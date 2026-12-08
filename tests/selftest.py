@@ -350,7 +350,8 @@ assert bot.find_plates('500 СОМ') == [('01', '500COM')] == bot.find_plates('5
 
 # именные номера: картинка с текстом, /name без текста ждёт следующее сообщение, просто латинское слово — тоже именной
 assert bot.name_text('vip  01') == 'VIP 01' and bot.name_text('lexus') == 'LEXUS' and bot.name_text('ВОСС') == 'BOCC'
-assert [bot.name_text(x) for x in ('1ABC', 'A1', 'ЛЕКСУС', 'LEX-US', 'ABCDEFGHIJK')] == [None] * 5
+assert [bot.name_text(x) for x in ('1ABC', 'A1', 'ЛЕКСУС', 'LEX-US', 'NUZHDOVA', 'AB 12345 6')] == [None] * 6
+assert bot.name_text('nuzhdov') == 'NUZHDOV' and bot.name_text('AB 12 345') == 'AB 12 345' and bot.name_text('kg') == 'KG'
 texts()
 msg('/name lexus')
 assert last['sendPhoto']['caption'].startswith('<b>Именной номер 01 KG LEXUS</b>'), last['sendPhoto']
@@ -370,6 +371,21 @@ assert e['message_id'] == 5 and 'как ноль' in e['media']['caption'] and e
 cb('n|02|0|VIP OO')
 assert '02 KG VIP OO' in last['editMessageMedia']['media']['caption'] and 'как ноль' not in last['editMessageMedia']['media']['caption']
 texts()
+assert bot.split_name('01kgNARYN', '05') == ('01', 'NARYN') == bot.split_name('1 KG naryn', '05')
+assert bot.split_name('02 LEXUS', '01') == ('02', 'LEXUS') and bot.split_name('KG 0001', '03') == ('03', 'KG 0001')
+assert bot.split_name('01 KG 0001', '03') == ('01', 'KG 0001')            # после KG цифры — KG часть имени
+assert bot.split_name('1ABC', '03') == ('03', '1ABC')
+msg('01kgNARYN')
+assert 'Именной номер 01 KG NARYN' in texts()[-1]
+msg('/name 02 kg kochkor')
+assert 'Именной номер 02 KG KOCHKOR' in texts()[-1]
+msg('/name lexus')                                    # проданный — предупреждаем; в другом регионе тоже
+assert 'Уже продан: 01 KG LEXUS' in texts()[-1]
+msg('/name 02 vip 01')
+assert 'Уже продан: 01 KG VIP01' in texts()[-1]
+msg('/name naryn')
+t = texts()[-1]
+assert 'Уже продан' not in t and '63-23-63' in t and len(last['sendPhoto']['caption']) < 1024, t
 msg('/name 1ABC')
 assert 'Так именной номер не напишешь' in texts()[-1]
 msg('AMG')                                            # три буквы — по-прежнему серия, не именной
