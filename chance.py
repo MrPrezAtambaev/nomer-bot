@@ -13,7 +13,8 @@ AGAIN_STUCK = 6 * 3600      # а зависшие (срок вышел боль�
 STUCK = dt.timedelta(days=1)
 PER_PAGE = 30       # номеров на странице
 HALF_AHEAD = 60     # уценку показываем на столько дней вперёд
-HALF_LATE = 14      # и столько дней после расчётной даты: правило «185 дней» примерное
+HALF_LATE = 14      # и столько дней после расчётной даты: портал мог снизить цену с задержкой
+HALF_RULE = 2       # версия правила в памяти уценки: сменилось правило — даты пересчитываем (1 — «торги + 185 дней»)
 
 
 # ---------- брони ----------
@@ -120,13 +121,13 @@ def half_need(cand, cache):
     for sym in list(cache):
         if sym not in cand:
             del cache[sym]
-    return [s for s in sorted(cand) if s not in cache or cache[s]['price'] != cand[s]]
+    return [s for s in sorted(cand) if s not in cache or cache[s]['price'] != cand[s] or cache[s].get('v') != HALF_RULE]
 
 
 def half_note(p, price):
     """Запись для памяти уценки по странице номера."""
     h = card.half_at(p) if p['status'] == 'free' and p['type'] == 'plain' else None
-    return {'price': price, 'start': p['price'], 'half': h.isoformat() if h else None}
+    return {'price': price, 'start': p['price'], 'half': h.isoformat() if h else None, 'v': HALF_RULE}
 
 
 def half_items(cache, now):
@@ -142,9 +143,9 @@ def half_items(cache, now):
 
 def half_pages(region, items, free, at, left=0):
     """Страницы /half. items — из half_items, free — нынешние цены. left — сколько страниц номеров ещё не прочитано."""
-    head = ('<b>📉 Скоро −50%%</b> · %s %s\nУже продаются без аукциона за 80%% стартовой цены. Примерно через 185 дней '
-            'после последних торгов портал снижает цену до 50%% — тогда их и брать.' % (region, srs.REGIONS[region]))
-    tail = ['Дата — прикидка по правилу, может сдвинуться на несколько дней. Чтобы не проспать: '
+    head = ('<b>📉 Скоро −50%%</b> · %s %s\nУже продаются без аукциона за 80%% стартовой цены. Через 6 месяцев со дня '
+            'выхода без аукциона цена падает до 50%% — тогда их и брать.' % (region, srs.REGIONS[region]))
+    tail = ['Дата — по правилу Минцифры, день выхода — по истории торгов. Чтобы не проспать: '
             '<code>/sub 777 до 31000</code> — напишу, когда номер с этими цифрами станет не дороже этой цены.']
     if left:
         tail.append('⏳ Ещё не прочитал %d номеров — дочитываю понемногу, чтобы не нагружать портал. '

@@ -6,7 +6,10 @@ import forecast
 import srs
 
 DISCOUNT = 0.8      # цена без аукциона = 80% стартовой
-HALF_DAYS = 185     # −50% примерно через 185 дней после последних торгов
+# Ещё −30% стартовой (итого 50%) — через 6 месяцев со дня выхода без аукциона, то есть со дня скидки 20% (Минцифры,
+# kaktus.media 29.04.2022: «в шестимесячный срок со дня снижения стоимости на 20%»). FAQ портала про это молчит: «20%,
+# и эта сумма остаётся». Сверено 08.12.2026 по 140 свободным номерам Бишкека — ни одного расхождения.
+HALF_MONTHS = 6
 BASE = srs.BASE
 
 
@@ -51,12 +54,15 @@ def link(p):
 
 
 def half_at(p):
-    """Когда цена свободного номера, вышедшего из аукциона, упадёт до 50% стартовой: последние торги + HALF_DAYS.
-    None — номер не за 80% или торгов не было."""
+    """Когда цена свободного номера, вышедшего из аукциона, упадёт до 50% стартовой: день выхода без аукциона
+    (по правилу отсечки) + HALF_MONTHS. -> datetime (00:00) или None — номер не за 80% или торгов не было."""
     if not (p['price2'] and p['price']) or round(p['price2'] / p['price'], 2) != DISCOUNT:
         return None
-    failed = [srs.ts(a['at']) for a in p['auctions'] if a['st'] == 'failed']
-    return max(failed) + dt.timedelta(days=HALF_DAYS) if failed else None
+    failed = sorted(srs.ts(a['at']) for a in p['auctions'] if a['st'] == 'failed')
+    if not failed:
+        return None
+    out = forecast.release(failed[-1], forecast.cutoff(forecast.cycle(failed)[0]))
+    return dt.datetime.combine(forecast.addm(out, HALF_MONTHS), dt.time())
 
 
 def build(p, now):

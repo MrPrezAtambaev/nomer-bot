@@ -697,17 +697,27 @@ bot.BRON_LIST.clear()
 msg('/bron 2')
 assert 'не ответил' in texts()[-1]
 
-# /half: свободные за 80% стартовой — когда подешевеют вдвое (последние торги + 185 дней)
+# /half: свободные за 80% стартовой — когда подешевеют вдвое: день выхода без аукциона + 6 месяцев. Торги — пять
+# несостоявшихся с шагом 21 день от первых; выход — в день отсечки (первые + 3 месяца), уценка — первые + 9 месяцев
 half_free = {'777NAN': 49600, '777QXZ': 49600, '777BOS': 49600, '777KOT': 40000, '777FAR': 49600, '123ABC': 1500}
-lasts = {'777NAN': '15.06.2026 12:00', '777QXZ': '01.03.2026 12:00', '777BOS': '01.06.2026 12:00', '777FAR': '01.11.2026 12:00',
-         '777KOT': '01.01.2026 12:00'}
+firsts = {'777NAN': dt.date(2026, 3, 15), '777QXZ': dt.date(2025, 12, 1), '777BOS': dt.date(2026, 3, 1),
+          '777FAR': dt.date(2026, 8, 1), '777KOT': dt.date(2025, 9, 1)}
+hist = lambda d: [auc((d + dt.timedelta(days=21 * k)).strftime('%d.%m.%Y 12:00'), 'failed') for k in range(5)]
 
 
 def half_plate(region, sym, timeout=20, tries=3):
     calls.append(sym)
     start, now_ = (80000, 40000) if sym == '777KOT' else (62000, 49600)      # 40 000 — это 50% от 80 000, а не 80% от 50 000
-    return plate(region=region, sym=sym, type='plain', status='free', price=start, price2=now_,
-                 auctions=[auc(lasts[sym], 'failed'), auc('01.01.2026 10:00', 'failed')])
+    return plate(region=region, sym=sym, type='plain', status='free', price=start, price2=now_, auctions=hist(firsts[sym]))
+
+
+assert bot.card.half_at(half_plate('01', '777NAN')) == dt.datetime(2026, 12, 15)
+# как у 090AKR 08.12.2026: последние торги 11.06.2026 — последние по правилу, выход 12.06, уценка 12.12
+akr = [auc(x, 'failed') for x in ('10.03.2026 10:00', '31.03.2026 10:00', '21.04.2026 10:00', '12.05.2026 10:00',
+                                    '02.06.2026 10:00', '11.06.2026 13:50')]
+assert bot.card.half_at(plate(price=22000, price2=17600, auctions=akr)) == dt.datetime(2026, 12, 12)
+assert bot.card.half_at(plate(price=22000, price2=11000, auctions=akr)) is None          # уже 50%
+calls.clear()
 
 
 srs.fetch_plate = half_plate
@@ -723,20 +733,22 @@ for _ in range(100):                                  # остальные дв�
     if not bot.HALF_JOB:
         break
     time.sleep(0.05)
-assert not bot.HALF_JOB and sorted(calls) == sorted(lasts), calls
+assert not bot.HALF_JOB and sorted(calls) == sorted(firsts), calls
 assert 'Ещё не прочитал' in t[-1] or '/777NAN' in t[-1]
 cb('b|01|half|0')
 t = texts()[-1]
-assert 'со дня на день' in t and '/777BOS — 49 600 → <b>31 000</b>' in t and '≈ 17.12' in t and '/777NAN' in t, t
+assert 'со дня на день' in t and '/777BOS — 49 600 → <b>31 000</b>' in t and '≈ 15.12' in t and '/777NAN' in t, t
 assert t.index('/777BOS') < t.index('/777NAN') and 'Ещё не прочитал' not in t, t
 assert not any(x in t for x in ('/777QXZ', '/777KOT', '/777FAR', '/123ABC')), t
 assert '✅ 📉 Скоро −50%' in str(last['editMessageText']['reply_markup'])
-assert json.load(open(os.path.join(TMP, 'half.json')))['01']['777NAN']['half'].startswith('2026-12-17')
+assert json.load(open(os.path.join(TMP, 'half.json')))['01']['777NAN']['half'].startswith('2026-12-15')
 calls.clear()
 half_free['777NAN'] = 31000                           # подешевел — из кандидатов ушёл, страницы не нужны
 bot.NICE.clear()
 cb('b|01|half|0')
 assert not calls and '/777NAN' not in texts()[-1] and '777NAN' not in bot.HALF['01']
+bot.HALF['01']['777BOS'].pop('v')                     # запись по старому правилу — перечитаем
+assert chance.half_need({'777BOS': 49600}, dict(bot.HALF['01'])) == ['777BOS']
 bot.NICE.clear()
 srs.fetch_all_free = broken
 msg('/half')
