@@ -360,6 +360,16 @@ msg('/name')
 assert 'Напиши, какой именной номер' in texts()[-1]
 msg('nuzhdov')
 assert 'Именной номер 01 KG NUZHDOV' in texts()[-1] and not bot.NAME_WAIT
+msg('/name lexus')
+assert 'reply_markup' not in last['sendPhoto']                       # нет буквы O — нечего переключать
+msg('/name boss')
+assert last['sendPhoto']['reply_markup']['inline_keyboard'][0][0]['callback_data'] == 'n|01|1|BOSS'
+cb('n|01|1|BOSS')                                     # O как ноль: та же картинка меняется в том же сообщении
+e = last['editMessageMedia']
+assert e['message_id'] == 5 and 'как ноль' in e['media']['caption'] and e['reply_markup']['inline_keyboard'][0][0]['callback_data'] == 'n|01|0|BOSS'
+cb('n|02|0|VIP OO')
+assert '02 KG VIP OO' in last['editMessageMedia']['media']['caption'] and 'как ноль' not in last['editMessageMedia']['media']['caption']
+texts()
 msg('/name 1ABC')
 assert 'Так именной номер не напишешь' in texts()[-1]
 msg('AMG')                                            # три буквы — по-прежнему серия, не именной
@@ -368,6 +378,7 @@ msg('привет')
 assert 'Не вижу номера' in texts()[-1]
 if bot.render.name_png('01', 'NUZHDOV'):
     assert bot.render.plate('01', '', 520, name='ABCDEFGHIJ').size == (520, 112)
+    assert bot.render.plate('01', '', 520, name='OO 0', o0=True).size == (520, 112)
 
 # перестановки букв: кнопка под серией, один список на все серии из тех же букв
 assert series.perms('VVY') == ['VVY', 'VYV', 'YVV'] and len(series.perms('BQR')) == 6 and series.perms('AAA') == ['AAA']

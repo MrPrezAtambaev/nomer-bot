@@ -3,6 +3,7 @@ import datetime as dt
 import html
 import io
 import os
+import re
 import zlib
 
 from card import dm
@@ -148,10 +149,22 @@ def _flag(im, x, y, h):
     im.paste(f, (round(x), round(y)))
 
 
-def plate(region, sym, width, name=None):
+def _zero(font):
+    """Цифра 0 без черты справа сверху: левую половину знака отражаем вправо. -> маска 'L' и сдвиг (dx, dy) от линии."""
+    from PIL import Image, ImageDraw, ImageOps
+    l, t, r, b = font.getbbox('0', anchor='ls')
+    m = Image.new('L', (r - l, b - t), 0)
+    ImageDraw.Draw(m).text((-l, -t), '0', font=font, fill=255, anchor='ls')
+    half = m.size[0] // 2
+    m.paste(ImageOps.mirror(m.crop((0, 0, half, m.size[1]))), (m.size[0] - half, 0))
+    return m, l, t
+
+
+def plate(region, sym, width, name=None, o0=False):
     """Номерной знак как на портале (класс lp-one-line: 520×112 в CSS). -> картинка RGB шириной width.
 
-    name — именной номер (LEXUS, VIP 01): вместо цифр и букв одна строка размером букв, по центру правой части.
+    name — именной номер (LEXUS, VIP 01): цифры крупно, буквы мельче, как у обычного; o0 — буква O в виде цифры 0
+    без черты (человек выбирает кнопкой).
     """
     from PIL import Image, ImageDraw
     k = width / 520.0 * 3                          # в три раза крупнее, потом уменьшаем — края сглажены
@@ -180,12 +193,28 @@ def plate(region, sym, width, name=None):
     _flag(im, x, px(98) - cap(fk), round(cap(fk)))
 
     if name:
-        f = _font(PLATE_FONTS, px(86))
-        w, room = d.textlength(name, font=f), px(368 - 24)
-        if w > room:
-            f = _font(PLATE_FONTS, int(px(86) * room / w))
-            w = d.textlength(name, font=f)
-        d.text((px(331) - w / 2, px(56) + cap(f) / 2), name, font=f, fill=INK, anchor='ls')
+        # как у обычного номера: цифры крупно (104), буквы мельче (86), на одной линии; пробел — зазор 10
+        runs = re.findall(r'\d+|O|[^\dO ]+| +' if o0 else r'\d+|[^\d ]+| +', name)
+        room = px(368 - 24)
+
+        def lay(z):
+            fd, fl = _font(PLATE_FONTS, int(px(104) * z)), _font(PLATE_FONTS, int(px(86) * z))
+            parts = [(r, None if r[0] == ' ' else fd if r[0].isdigit() or (o0 and r == 'O') else fl) for r in runs]
+            return fd, fl, parts, [px(12) * z if f is None else d.textlength('0' if r == 'O' and o0 else r, font=f)
+                                   for r, f in parts]
+
+        fd, fl, parts, ws = lay(1)
+        if sum(ws) > room:              # длинный — уменьшаем всё вместе, пропорция цифр и букв остаётся
+            fd, fl, parts, ws = lay(room / sum(ws))
+        tall = fd if any(f is fd for _, f in parts) else fl
+        x, base = px(331) - sum(ws) / 2, px(56) + cap(tall) / 2
+        for (r, f), w in zip(parts, ws):
+            if o0 and r == 'O':
+                m, dx, dy = _zero(f)
+                im.paste(INK, (round(x + dx), round(base + dy)), m)
+            elif f is not None:
+                d.text((x, base), r, font=f, fill=INK, anchor='ls')
+            x += w
         return im.resize((round(width), round(width * 112 / 520)), Image.LANCZOS)
 
     # цифры крупно, буквы мельче, на одной линии; вместе — по центру правой части
@@ -203,14 +232,14 @@ def plate(region, sym, width, name=None):
     return im.resize((round(width), round(width * 112 / 520)), Image.LANCZOS)
 
 
-def name_png(region, name):
+def name_png(region, name, o0=False):
     """Именной номер отдельной картинкой: знак на белом поле. -> bytes PNG или None без Pillow."""
     try:
         from PIL import Image
     except ImportError:
         return None
     W, P = 900, 40
-    pl = plate(region, '', W - 2 * P, name=name)
+    pl = plate(region, '', W - 2 * P, name=name, o0=o0)
     im = Image.new('RGB', (W, pl.size[1] + 2 * P), '#ffffff')
     im.paste(pl, (P, P))
     buf = io.BytesIO()

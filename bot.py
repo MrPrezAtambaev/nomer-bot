@@ -420,8 +420,11 @@ NAME_RULES = ('Латинские буквы и цифры, в начале не
               '<code>/name VIP 01</code>, другой регион — <code>/name 02 LEXUS</code>.' % NAME_MAX)
 
 
-def send_name(cid, region, raw):
-    """Именной номер картинкой — как он будет выглядеть. Проверить его на портале нельзя: там только 3 цифры + 3 буквы."""
+def send_name(cid, region, raw, o0=False, mid=None):
+    """Именной номер картинкой — как он будет выглядеть. Проверить его на портале нельзя: там только 3 цифры + 3 буквы.
+
+    o0 — буква O в виде нуля без черты; переключается кнопкой под картинкой (mid — это сообщение, меняем картинку в нём).
+    """
     name = name_text(raw)
     if not name:
         return say(cid, 'Так именной номер не напишешь. ' + NAME_RULES)
@@ -430,13 +433,26 @@ def send_name(cid, region, raw):
            'непристойное и призывы к насилию. Свободен ли — бот не проверит: портал ищет только обычные номера '
            '(3 цифры + 3 буквы). Именные продаёт «Инфоком» при ГРС; в 2017–2018 такой стоил 100 000 сом.'
            ) % (region, html.escape(name))
-    img = render.name_png(region, name)
+    kb = None
+    if 'O' in name:
+        o0 = bool(o0)
+        cap += '\n\nБуква O нарисована как ноль, только без черты.' if o0 else ''
+        kb = {'inline_keyboard': [[{'text': '🔤 O обычная' if o0 else '0️⃣ O как ноль, без черты',
+                                    'callback_data': 'n|%s|%d|%s' % (region, not o0, name)}]]}
+    img = render.name_png(region, name, o0=o0)
     if img:
-        r = tg('sendPhoto', {'chat_id': cid, 'caption': cap, 'parse_mode': 'HTML'},
-               files={'photo': ('%s.png' % name.replace(' ', '_'), img, 'image/png')})
+        photo = {'photo': ('%s.png' % name.replace(' ', '_'), img, 'image/png')}
+        if mid:
+            r = tg('editMessageMedia', {'chat_id': cid, 'message_id': mid, 'reply_markup': kb, 'media': {
+                'type': 'photo', 'media': 'attach://photo', 'caption': cap, 'parse_mode': 'HTML'}}, files=photo)
+        else:
+            r = tg('sendPhoto', dict({'chat_id': cid, 'caption': cap, 'parse_mode': 'HTML'}, **({'reply_markup': kb} if kb else {})),
+                   files=photo)
         if r.get('ok'):
             return
         log('sendPhoto', cid, r.get('description'))
+        if mid:
+            return
     say(cid, cap)
 
 
@@ -1375,6 +1391,11 @@ def on_callback(q):
         ok = re.fullmatch(r'0[1-9]', rest)
         done('Регион %s' % rest if ok else '')
         return set_region(cid, rest, mid) if ok else None
+    if act == 'n':      # именной номер: буква O обычная или как ноль — регион|1/0|текст
+        mm = re.fullmatch(r'(0[1-9])\|([01])\|(.+)', rest)
+        name = name_text(mm.group(3)) if mm else None
+        done()
+        return send_name(cid, mm.group(1), name, o0=mm.group(2) == '1', mid=mid) if name else None
     if act == 'p':      # листаем список: регион|буквы или цифры|страница
         mm = re.fullmatch(r'(0[1-9])\|(%s)\|(\d{1,3})' % LIST_KEY, rest)
         done()
