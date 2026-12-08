@@ -6,6 +6,7 @@ import datetime as dt
 import html
 import http.client
 import re
+import ssl
 import threading
 import time
 import urllib.parse
@@ -34,6 +35,35 @@ MSG = [
 _gate = threading.Lock()
 _last = [0.0]
 MIN_GAP = 0.25      # не чаще 4 запросов в секунду на весь бот
+
+
+# Один TLS-контекст на все соединения. Свой контекст на каждое новое соединение — это заново читать системные
+# сертификаты: на машине (OpenSSL 3) это дорого по процессору и дробит память. Контекст можно делить между потоками.
+CTX = ssl.create_default_context()
+
+# Портал иногда лежит часами: 02.12.2026 с 10:24 он отвечал HTTP 502, потом до 18:32 отдавал страницы без данных.
+# Помним, с какого момента он не отвечает: бот реже его дёргает, не засоряет лог и пишет владельцу.
+_down = {'since': None, 'err': ''}
+
+
+def health(ok, err=None):
+    """Отметить исход обращения: ok — страница пришла и разобралась."""
+    if ok:
+        _down['since'] = None
+        return
+    if _down['since'] is None:
+        _down['since'] = time.time()
+    _down['err'] = str(err or '')[:200]
+
+
+def down_for():
+    """Сколько секунд портал не отвечает подряд; 0 — отвечает."""
+    return time.time() - _down['since'] if _down['since'] else 0
+
+
+def down_info():
+    """-> (с какого времени, последняя ошибка) или None."""
+    return (_down['since'], _down['err']) if _down['since'] else None
 
 
 def _throttle():
@@ -98,7 +128,7 @@ class _Http:
             reused = self.c is not None
             try:
                 if self.c is None:
-                    self.c = http.client.HTTPSConnection(HOST, timeout=timeout)
+                    self.c = http.client.HTTPSConnection(HOST, timeout=timeout, context=CTX)
                 elif self.c.sock is not None:
                     self.c.sock.settimeout(timeout)
                 if jar:
@@ -130,6 +160,9 @@ def _request(path, data=None, timeout=20, tries=3, jar=None):
     h = _take('http') or _Http()
     try:
         return h.send(path, data, timeout=timeout, tries=tries, jar=jar)
+    except Exception as e:
+        health(False, e)
+        raise
     finally:
         _give('http', h)
 
@@ -201,9 +234,15 @@ def parse_plate(page, region, sym):
         return L[L.index(lbl) + k] if lbl in L and L.index(lbl) + k < len(L) else None
 
     if 'Тиби' not in L:
-        raw = m.group(1) if m else ''
-        text = next((ru for key, ru in MSG if key in raw), raw or 'Портал не показал этот номер.')
+        if not m:
+            # ни данных номера, ни сообщения об ошибке: так портал отвечает, когда у него сбой (02.12.2026)
+            health(False, 'страница номера без данных')
+            raise RuntimeError('nomer.srs.kg: страница номера пришла без данных')
+        health(True)
+        raw = m.group(1)
+        text = next((ru for key, ru in MSG if key in raw), raw)
         return {'ok': False, 'msg': text, 'region': region, 'sym': sym}
+    health(True)
 
     typ = after('Тиби') or ''
     st_raw = after('Макамы') or ''
@@ -267,6 +306,7 @@ ROWS = {'plates': 64, 'auctions': 10}       # размер страницы за
 REGION_FIELD = {'plates': 'j_idt75', 'auctions': 'j_idt58'}
 AUC_PLANNED, AUC_FAILED = 1, 9              # статусы в списке торгов: назначены, не состоялись
 AUC_MAX_PAGES = 240                         # потолок одной выкачки списка торгов — минута работы при 4 запросах/с
+AUC_WINDOW_PAGES = 200                      # потолок чтения окна по датам (весь Бишкек за неделю — около 100 страниц)
 FREE_MAX_PAGES = 160                        # потолок выкачки всех свободных региона (самый большой, 04, — 92 страницы)
 
 
@@ -282,10 +322,14 @@ class _List:
         self.kind, self.rows, self.path = kind, ROWS[kind], '/%s.xhtml' % kind
         self.jar = {}
         page = _request(self.path, jar=self.jar)
-        self.vs = re.search(r'name="javax.faces.ViewState"[^>]*value="([^"]+)"', page).group(1)
+        vs = re.search(r'name="javax.faces.ViewState"[^>]*value="([^"]+)"', page)
         self.rf = REGION_FIELD[kind]
-        sel = re.search(r'<select id="%s_input".*?</select>' % self.rf, page, re.S).group(0)
-        self.uuids = re.findall(r'<option value="([0-9a-f-]{36})"', sel)      # «все регионы», затем 01…09
+        sel = re.search(r'<select id="%s_input".*?</select>' % self.rf, page, re.S)
+        self.uuids = re.findall(r'<option value="([0-9a-f-]{36})"', sel.group(0)) if sel else []   # «все», затем 01…09
+        if not vs or len(self.uuids) != 10:
+            health(False, 'страница списка без формы')
+            raise RuntimeError('nomer.srs.kg: страница списка пришла без формы')
+        self.vs = vs.group(1)
         self.form, self.total, self.head = {}, 0, ''
         self.moved = False      # таблицу листали: она запомнила страницу
 
@@ -300,7 +344,9 @@ class _List:
                        'javax.faces.partial.event': 'change'})
         m = re.search(r'rowCount:(\d+)', r)
         if not m:
+            health(False, 'список не открылся')
             raise RuntimeError('nomer.srs.kg: список не открылся')
+        health(True)
         self.total = int(m.group(1))
         want = min(self.total, self.rows)
         if self.moved or r.count(self.ROW[self.kind]) != want:
@@ -456,23 +502,27 @@ def _auction_rows(x):
     return out
 
 
-def fetch_auctions(region, digits='', series='', status=AUC_PLANNED, since=None):
+def fetch_auctions(region, digits='', series='', status=AUC_PLANNED, since=None, until=None):
     """Торги из списка аукционов по региону и маске. -> [{'sym', 'start', 'at', 'verif', 'total'}].
 
-    Назначенные (AUC_PLANNED) портал отдаёт от ближайших, несостоявшиеся (AUC_FAILED) — от последних; since обрывает
-    чтение на первых торгах раньше этого момента. В странице 10 строк, поэтому длинный список читаем в четыре сессии.
+    Назначенные (AUC_PLANNED) портал отдаёт от ближайших, несостоявшиеся (AUC_FAILED) — от последних. since и until
+    задают окно: чтение обрывается на первых торгах раньше since (несостоявшиеся) или позже until (назначенные).
+    Так можно читать и весь регион без маски: в Бишкеке за неделю ~950 несостоявшихся и ~830 назначенных торгов
+    (замер 08.12.2026). В странице 10 строк, поэтому длинный список читаем в четыре сессии.
     """
     args = ('auctions', region, 'kg.infocom.auction.enums.AuctionStatus@%d' % status, digits, series)
     first = _list(*args)
     total = first.total
     pages = -(-total // 10)
-    if since:
-        pages = min(pages, AUC_MAX_PAGES // 4)
+    window = since is not None or until is not None
+    if window:
+        pages = min(pages, AUC_WINDOW_PAGES)
     if not pages or pages > AUC_MAX_PAGES:
         _free(first)
         if pages:
             raise RuntimeError('маска слишком широкая: %d торгов' % total)
         return []
+    past = lambda a: (since is not None and a['at'] < since) or (until is not None and a['at'] > until)
 
     def read(nums):
         lst = first if nums[0] == 0 else _list(*args)
@@ -492,13 +542,30 @@ def fetch_auctions(region, digits='', series='', status=AUC_PLANNED, since=None)
             if out and got == out[-len(got):]:      # та же страница второй раз — не долбим портал по кругу
                 raise RuntimeError('nomer.srs.kg: список торгов не листается')
             out += got
-            if since and got[-1]['at'] < since:
+            if window and past(got[-1]):
                 break
         _free(lst)
         return out
 
-    if since:
-        return [a for a in read(range(pages)) if a['at'] >= since]
+    if window:
+        # Сколько страниц займёт окно, видно по первой: короткое читаем подряд в одной сессии, длинное — в четыре
+        # вперемешку (0, 4, 8… / 1, 5, 9…), каждая сессия останавливается сама, дойдя до края окна.
+        head = _auction_rows(first.head)
+        span = abs((head[0]['at'] - head[-1]['at']).total_seconds()) if len(head) > 1 else 0
+        edge = since if since is not None else until
+        need = abs((head[0]['at'] - edge).total_seconds()) / max(span, 60) + 1 if head else 1
+        k = max(1, min(4, int(need // 6)))
+        if k == 1:
+            parts = [read(range(pages))]
+        else:
+            with ThreadPoolExecutor(k) as ex:
+                parts = list(ex.map(read, [range(i, pages, k) for i in range(k)]))
+        seen, rows = set(), []
+        for a in sorted((a for part in parts for a in part if not past(a)), key=lambda a: a['at'], reverse=since is not None):
+            if (a['sym'], a['at']) not in seen:     # пока читали, список сдвинулся — та же строка могла прийти дважды
+                seen.add((a['sym'], a['at']))
+                rows.append(a)
+        return rows
     size = -(-pages // max(1, min(4, pages // 8)))
     with ThreadPoolExecutor(4) as ex:
         parts = list(ex.map(read, [range(i, min(i + size, pages)) for i in range(0, pages, size)]))

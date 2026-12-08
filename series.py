@@ -1,7 +1,8 @@
-"""Списки номеров, сгруппированно: серия целиком (одни буквы) и все номера с одними цифрами."""
+"""Списки номеров, сгруппированно: серия целиком (одни буквы), её перестановки и все номера с одними цифрами."""
 import collections
 import datetime as dt
 import html
+import itertools
 import re
 from concurrent.futures import ThreadPoolExecutor
 
@@ -28,14 +29,14 @@ def fetch_auction_digits():
     return digs if 20 <= len(digs) <= 80 else None
 
 
-def _pages(region, syms):
+def _pages(region, syms, threads=4):
     def one(sym):
         try:
             return srs.fetch_plate(region, sym, timeout=15, tries=2)
         except Exception:
             return None
 
-    with ThreadPoolExecutor(4) as ex:
+    with ThreadPoolExecutor(threads) as ex:
         return list(ex.map(one, syms))
 
 
@@ -73,7 +74,7 @@ def _sort(pages, now, out, part):
             out['none'] += 1
 
 
-def collect(region, series, now, digits=None):
+def collect(region, series, now, digits=None, part=lambda sym: sym[:3]):
     """Собрать серию: список свободных + страницы аукционных цифр. -> dict с группами или {'msg': ...}."""
     digits = digits or AUCTION_DIGITS
     probe = srs.fetch_plate(region, digits[0] + series, timeout=15, tries=2)
@@ -82,7 +83,34 @@ def collect(region, series, now, digits=None):
     free = srs.fetch_free(region, '', series)
     todo = [d + series for d in digits[1:] if d + series not in free]
     out = _blank(free)
-    _sort(([probe] if digits[0] + series not in free else []) + _pages(region, todo), now, out, lambda sym: sym[:3])
+    _sort(([probe] if digits[0] + series not in free else []) + _pages(region, todo), now, out, part)
+    return out
+
+
+def perms(letters):
+    """Все серии из тех же букв: VVY -> VVY VYV YVV. Сама серия — первой."""
+    return [letters] + sorted({''.join(x) for x in itertools.permutations(letters)} - {letters})
+
+
+def collect_perms(region, letters, now, digits=None):
+    """Серии из тех же букв в одном списке. Номера в группах — целиком (цифры и буквы). -> dict, как у серии.
+
+    Каждая серия — около 40 запросов, поэтому шесть перестановок (три разные буквы) — около минуты.
+    """
+    out = _blank({})
+    out['bad'] = []
+    for ser in perms(letters):
+        one = collect(region, ser, now, digits, part=lambda sym: sym)
+        if one.get('msg'):                          # запрещённое сочетание — пропускаем, но называем
+            out['bad'].append(ser)
+            continue
+        out['free'].update(one['free'])
+        for k in ('auc', 'wait', 'idle', 'booked'):
+            out[k] += one[k]
+        for k in ('sold', 'none', 'err'):
+            out[k] += one[k]
+    if len(out['bad']) == len(perms(letters)):
+        return {'msg': 'Все перестановки — запрещённые сочетания букв.'}
     return out
 
 
@@ -124,15 +152,23 @@ def _rows(price, cmds):
 
 
 def fmt(region, key, data, now):
-    """Текст списка для Telegram (HTML): key — три буквы серии или три цифры. Номера — командами: нажал и получил карточку."""
-    by_digits = key.isdigit()
-    cmd = (lambda x: card.pcmd(region, key + x)) if by_digits else (lambda x: card.pcmd(region, x + key))
-    part = (lambda sym: sym[3:]) if by_digits else (lambda sym: sym[:3])
-    row = lambda price, ds: _rows(price, [cmd(d) for d in sorted(ds)])
+    """Текст списка для Telegram (HTML): key — три буквы серии, три буквы со звёздочкой (все перестановки) или три
+    цифры. Номера — командами: нажал и получил карточку."""
+    by_digits, perm = key.isdigit(), key.endswith('*')
+    if perm:                                        # в группах номера целиком, по сериям: VVY, потом VYV…
+        cmd, part, order = (lambda x: card.pcmd(region, x)), (lambda sym: sym), (lambda x: (x[3:], x))
+    elif by_digits:
+        cmd, part, order = (lambda x: card.pcmd(region, key + x)), (lambda sym: sym[3:]), (lambda x: x)
+    else:
+        cmd, part, order = (lambda x: card.pcmd(region, x + key)), (lambda sym: sym[:3]), (lambda x: x)
+    row = lambda price, ds: _rows(price, [cmd(d) for d in sorted(ds, key=order)])
     desc = lambda v: -(v or 0)
-    out = ['<b>%s %s</b> · %s %s' % ('Цифры' if by_digits else 'Серия', key, region, srs.REGIONS.get(region, ''))]
+    name = 'Перестановки %s' % key[:3] if perm else '%s %s' % ('Цифры' if by_digits else 'Серия', key)
+    out = ['<b>%s</b> · %s %s' % (name, region, srs.REGIONS.get(region, ''))]
+    if perm:
+        out.append('Серии: ' + ' '.join(card.scmd(region, x) for x in perms(key[:3]) if x not in data.get('bad', ())))
     if data.get('msg'):
-        return out[0] + '\n' + html.escape(data['msg'])
+        return '\n'.join(out) + '\n' + html.escape(data['msg'])
     free, auc, wait, idle, booked = data['free'], data['auc'], data['wait'], data['idle'], data['booked']
     if free:
         out.append('\n🟢 <b>Свободны без аукциона — %d</b>, сом' % len(free))
@@ -163,7 +199,7 @@ def fmt(region, key, data, now):
             gp = _by(items, lambda x: x['start'])
             for price in sorted(gp, key=desc):
                 out += _rows(price, [cmd(x['d']) + (' ⚠' if x['v2'] else '')
-                                     for x in sorted(gp[price], key=lambda x: x['d'])])
+                                     for x in sorted(gp[price], key=lambda x: order(x['d']))])
     if wait:
         out.append('\n⏳ <b>Между торгами — %d</b>' % len(wait))
         # у цифр таких номеров десятки, и прогноз у каждого свой — по датам делим только тех, кто уже выходит
@@ -191,7 +227,8 @@ def fmt(region, key, data, now):
         out += ['  %s — %s сом, оплата до %s' % (cmd(x['d']), card.money(x['price']),
                                               card.dm(x['due'], now, True) if x['due'] else '?') for x in booked]
     if not (free or auc or wait or idle or booked):
-        out.append('\nСвободных и аукционных номеров %s сейчас нет.' % ('с этими цифрами' if by_digits else 'в этой серии'))
+        out.append('\nСвободных и аукционных номеров %s сейчас нет.' % (
+            'с этими цифрами' if by_digits else 'в этих сериях' if perm else 'в этой серии'))
     tail = []
     if data['sold']:
         tail.append('продано аукционных: %d' % data['sold'])
@@ -201,6 +238,8 @@ def fmt(region, key, data, now):
         tail.append('не открылись: %d' % data['err'])
     if tail:
         out.append('\n' + ' · '.join(tail).capitalize())
+    if data.get('bad'):
+        out.append(('' if tail else '\n') + 'Запрещённые сочетания букв: %s' % ' '.join(data['bad']))
     notes = []
     if auc or idle or any(x['last'] is False for x in wait):
         notes.append('Без аукциона цена на 20% ниже старта.')
@@ -213,4 +252,7 @@ def fmt(region, key, data, now):
                      'смотри серию.')
     notes.append('Нажми на номер — пришлю карточку с графиком.')
     out.append('\n' + ' '.join(notes))
+    others = perms(key)[1:] if key.isalpha() else []
+    if others:
+        out.append('Те же буквы в другом порядке: %s' % ' '.join(card.scmd(region, x) for x in others))
     return '\n'.join(out)

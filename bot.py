@@ -5,6 +5,7 @@
          python3 bot.py card CHAT 888KYH 111HAH   — разово прислать карточки в чат
 Токен — BOT_TOKEN в окружении или в файле .env рядом. Состояние — data/state.json.
 """
+import ctypes
 import datetime as dt
 import html
 import http.client
@@ -27,6 +28,7 @@ import card      # noqa: E402
 import nice      # noqa: E402
 import render    # noqa: E402
 import series    # noqa: E402
+import soon      # noqa: E402
 import srs       # noqa: E402
 
 TZ = zoneinfo.ZoneInfo('Asia/Bishkek')
@@ -38,6 +40,8 @@ ADMIN = int(os.environ.get('ADMIN_CHAT') or 376894754)      # чат владе�
 KEEP = 20           # сколько последних запросов каждого чата помним для /stats
 IDLE = 600          # обычная проверка номера, сек
 MASK_IDLE = 900     # обычная проверка маски, сек
+DOWN_ALERT = 600    # портал молчит дольше — пишем владельцу (и ещё раз, когда оживёт)
+BOT_NAME = ['akyl_nomer_bot']       # имя бота для ссылок t.me/…?start=; при запуске берём из getMe
 
 
 def now():
@@ -91,14 +95,15 @@ def _tg_post(method, body, ctype, timeout):
         reused = c is not None
         try:
             if c is None:
-                c = http.client.HTTPSConnection(TG_HOST, timeout=timeout)
+                c = http.client.HTTPSConnection(TG_HOST, timeout=timeout, context=srs.CTX)
             elif c.sock is not None:
                 c.sock.settimeout(timeout)
             c.request('POST', '/bot%s/%s' % (TOKEN, method), body=body, headers={'Content-Type': ctype})
             r = c.getresponse()
             data = r.read()
         except Exception as e:
-            c.close()
+            if c is not None:
+                c.close()
             # Telegram закрыл простаивавшее соединение: запрос до него не дошёл, повторяем на новом. Таймаут — другое
             # дело: запрос мог быть выполнен, его повторяет только tg() со своей паузой.
             stale = isinstance(e, (OSError, http.client.BadStatusLine, http.client.CannotSendRequest))
@@ -153,6 +158,31 @@ def say(chat, text, kb=None, silent=False):
     if not r.get('ok'):
         log('sendMessage', chat, r.get('description'))
     return r
+
+
+# ---------- портал не отвечает ----------
+
+def down_since():
+    """С какого времени портал не отвечает, строкой; None — отвечает или замолчал меньше 5 минут назад."""
+    d = srs.down_info()
+    if not d or time.time() - d[0] < 300:
+        return None
+    t = dt.datetime.fromtimestamp(d[0], TZ).replace(tzinfo=None)
+    return t.strftime('%H:%M' if t.date() == now().date() else '%d.%m %H:%M')
+
+
+def fail_text():
+    """Что сказать человеку, когда портал не ответил."""
+    since = down_since()
+    if since:
+        return ('Портал nomer.srs.kg не отвечает с %s — сбой на их стороне. Слежение и маски проверят сами, '
+                'как только он оживёт.' % since)
+    return 'Портал nomer.srs.kg не ответил, попробуй ещё раз через минуту.'
+
+
+def quiet():
+    """Портал лежит дольше 5 минут: о сбое уже знаем, каждую неудачную проверку в лог не пишем."""
+    return srs.down_for() > 300
 
 
 # ---------- состояние ----------
@@ -255,6 +285,7 @@ def watching(cid, region, sym):
 # ---------- разбор ввода ----------
 
 CYR = str.maketrans('АВЕКМНОРСТУХ', 'ABEKMHOPCTYX')
+MONEY = re.compile(r'(?<=\d)(\s*)сом(?![а-яёa-z])')     # «500 сом» — это цена, а не номер 500 COM; «500 СОМ» — номер
 PLATE = re.compile(r'(?<![0-9A-Z])(?:(0?[1-9])[\s\-]*(?:KG)?[\s\-]*)?(\d{3})[\s\-]*([A-Z]{3})(?![0-9A-Z])')
 
 
@@ -264,7 +295,7 @@ def norm(text):
 
 def find_plates(text, region=DEFAULT_REGION):
     out = []
-    for m in PLATE.finditer(norm(text)):
+    for m in PLATE.finditer(norm(MONEY.sub(r'\1   ', text or ''))):
         item = ((m.group(1) or region).zfill(2), m.group(2) + m.group(3))
         if item not in out:
             out.append(item)
@@ -317,7 +348,7 @@ def send_card(cid, region, sym, extra=None, p=None):
     try:
         p = p or srs.fetch_plate(region, sym)
     except Exception as e:
-        say(cid, 'Портал nomer.srs.kg не ответил, попробуй ещё раз через минуту.')
+        say(cid, fail_text())
         log('fetch', region, sym, e)
         return None, None
     if not p['ok']:
@@ -466,7 +497,8 @@ def check_watch(key):
             if e:
                 e['busy'] = False
                 e['next'] = time.time() + min(60, max(3, delay_for(e, t)))
-        log('watch fetch', key, ex)
+        if not quiet():
+            log('watch fetch', key, ex)
         return
     with S.lock:
         e = S.d['watch'].get(key)
@@ -518,8 +550,9 @@ def check_mask(key):
             e = S.d['masks'].get(key)
             if e:
                 e['busy'] = False
-                e['next'] = time.time() + 120
-        log('mask fetch', key, ex)
+                e['next'] = time.time() + (300 if quiet() else 120)
+        if not quiet():
+            log('mask fetch', key, ex)
         return
     with S.lock:
         e = S.d['masks'].get(key)
@@ -564,8 +597,57 @@ def refresh_prices(_key=None):
         log('прайс-лист: аукционных цифр %d%s' % (len(digs), '' if digs == (old or digs) else ' — список изменился'))
 
 
+DOWN = {'told': None}       # о каком сбое портала (время начала) уже написали владельцу
+
+
+def portal_alert():
+    """Портал молчит дольше DOWN_ALERT — один раз написать владельцу; ожил — написать, сколько молчал."""
+    d = srs.down_info()
+    if d and DOWN['told'] is None and time.time() - d[0] > DOWN_ALERT:
+        DOWN['told'] = d[0]
+        log('ПОРТАЛ НЕ ОТВЕЧАЕТ с', down_since(), d[1])
+        say(ADMIN, '⚠️ Портал nomer.srs.kg не отвечает с %s: <code>%s</code>\nСлежение и маски пробуют дальше, '
+                   'реже. Напишу, когда оживёт.' % (down_since(), html.escape(d[1])))
+    elif not d and DOWN['told'] is not None:
+        mins = round((time.time() - DOWN['told']) / 60)
+        DOWN['told'] = None
+        took = '%d мин' % mins if mins < 120 else '%d ч %d мин' % divmod(mins, 60)
+        log('портал снова отвечает, молчал', took)
+        say(ADMIN, '✅ Портал nomer.srs.kg снова отвечает. Не отвечал %s.' % took)
+
+
+def rss_mb():
+    try:
+        for line in open('/proc/self/status'):
+            if line.startswith('VmRSS'):
+                return int(line.split()[1]) // 1024
+    except OSError:
+        return None
+
+
+def housekeeping():
+    """Раз в час: выбросить старые списки из памяти и вернуть системе освободившуюся память."""
+    t = time.time()
+    for k, v in list(LISTS.items()):
+        if t - v[0] > 3600:
+            LISTS.pop(k, None)
+    for k, v in list(NICE.items()):
+        if t - v[0] > 3600:
+            NICE.pop(k, None)
+    try:
+        # Сам Python память ОС почти не отдаёт, а куски, освобождённые в разных потоках, оседают в разных «аренах»
+        # glibc. 24.11–08.12.2026 бот вырос с 18 до 147 МБ. Здесь отдаём свободное обратно.
+        ctypes.CDLL('libc.so.6').malloc_trim(0)
+    except (OSError, AttributeError):
+        pass                # не Linux
+    mb = rss_mb()
+    if mb is not None:
+        log('MEM %d МБ' % mb)
+
+
 def watcher():
     pool = ThreadPoolExecutor(4)
+    soon_pool = ThreadPoolExecutor(1)       # календарь и сводки: долгие задачи по одной
     # Маски — в своей очереди: в 00:00 они срабатывают все разом, а номера в эту минуту проверяются раз в 2 с
     # и ждать за масками не должны. Проверка маски — один запрос, 0,4 с с машины; если портал в полночь тормозит,
     # два потока не дадут маскам занять больше половины из четырёх запросов в секунду.
@@ -584,7 +666,7 @@ def watcher():
 
     for e in list(S.d['watch'].values()) + list(S.d['masks'].values()):
         e['busy'] = False
-    saved = time.time()
+    saved = kept = time.time()
     prices_busy = [False]
     while True:
         try:
@@ -610,6 +692,11 @@ def watcher():
             if ts - saved > 5:
                 S.save()
                 saved = ts
+            portal_alert()
+            soon_tick(t, soon_pool)
+            if ts - kept > 3600:
+                kept = ts
+                housekeeping()
         except Exception:
             log('watcher loop', traceback.format_exc())
         time.sleep(1)
@@ -631,12 +718,17 @@ HELP = (
     'свободные, забронированные и те, что на торгах; длинный список листается кнопками. '
     'Номера в списках нажимаются: /777EEF — карточка, /EEF — серия, /777 — цифры. Такие ссылки без региона — '
     'всегда 01 (Бишкек), другой регион пишется в самой ссылке: /02_777EEF, /02_777.\n\n'
-    '/blat — красивые номера, которые можно купить прямо сейчас: лучшие, недорогие, зеркальные, слова, имена, авто\n'
+    'У серии есть кнопка «Все перестановки»: <code>VVY</code>, <code>VYV</code> и <code>YVV</code> одним списком.\n\n'
+    '/soon — какие номера выйдут без аукциона в ближайшие дни, по ночам. Там же можно включить сводку: в 21:00 — '
+    'что выходит этой ночью, после 00:00 — что вышло и что уже забронировали.\n'
+    '/blat — красивые номера, которые можно купить прямо сейчас: лучшие, недорогие, зеркальные, слова, имена, авто, '
+    'а также красивые из тех, что скоро выйдут\n'
     '/sub 777 — сообщать о любых свободных номерах без аукциона с цифрами 777. '
     'Ещё так: <code>/sub HAH</code>, <code>/sub 02 001</code>, <code>/sub 777 HAH</code>\n'
     '/list — за чем слежу, там же отписка\n'
     '/region — регион по умолчанию\n'
-    '/mode — карточка виджетом или картинкой'
+    '/mode — карточка виджетом или картинкой\n\n'
+    'В любом чате: напиши <code>@%s 777 KYH</code> — и отправь карточку собеседнику.'
 )
 
 
@@ -708,7 +800,9 @@ def cmd_sub(cid, arg):
     try:
         cur = srs.fetch_free(*m)
     except Exception as ex:
-        return say(cid, 'Не получилось открыть список: %s' % html.escape(str(ex)))
+        if 'широкая' in str(ex):
+            return say(cid, 'Не получилось открыть список: %s' % html.escape(str(ex)))
+        return say(cid, fail_text())
     with S.lock:
         e = S.d['masks'].setdefault(key, {'chats': [], 'seen': None, 'next': 0})
         if cid not in e['chats']:
@@ -732,7 +826,7 @@ LISTS = {}          # (регион, три буквы или три цифры)
 LIST_TTL = 600
 SERIES_IN = re.compile(r'(?:(0?[1-9])[\s\-_]*)?(?:KG[\s\-]*)?([A-Z]{3})')
 DIGITS_IN = re.compile(r'(?:(0?[1-9])(?:[\s\-_]*KG[\s\-_]*|[\s\-_]+))?(\d{3})')     # «01777» не берём: двусмысленно
-LIST_KEY = r'[A-Z]{3}|\d{3}'
+LIST_KEY = r'[A-Z]{3}\*?|\d{3}'      # VVY* — все перестановки букв VVY одним списком
 
 
 def auction_digits():
@@ -766,8 +860,13 @@ def list_kb(region, key, n, total):
         turn = lambda to, text: {'text': text, 'callback_data': 'p|%s|%s|%d' % (region, key, to)}
         rows.append(([turn(n - 1, '◂ стр. %d' % n)] if n else [])
                     + ([turn(n + 1, 'стр. %d из %d ▸' % (n + 2, total))] if n + 1 < total else []))
+    if key.endswith('*'):
+        return rows + [[{'text': '🔄 Обновить', 'callback_data': 's|%s|%s' % (region, key)}]]
     rows.append([{'text': '🔔 Сообщать о свободных %s' % key, 'callback_data': 'm|%s|%s' % (region, key)},
                  {'text': '🔄 Обновить', 'callback_data': 's|%s|%s' % (region, key)}])
+    n = len(series.perms(key)) if key.isalpha() else 1
+    if n > 1:
+        rows.append([{'text': '🔀 Все %d перестановки %s одним списком' % (n, key), 'callback_data': 's|%s|%s*' % (region, key)}])
     return rows
 
 
@@ -787,7 +886,10 @@ def send_list(cid, region, key, fresh=False, page=0, mid=None):
     """Список номеров: key — три буквы (серия) или три цифры (все номера с ними). mid — сообщение, которое листаем."""
     hit = LISTS.get((region, key))
     if not hit or (mid is None and time.time() - hit[0] > (60 if fresh else LIST_TTL)):
-        wait = ('🔎 Серия <b>%s</b>: читаю около 40 страниц портала, это 10–15 секунд…' % key if key.isalpha() else
+        perm = key.endswith('*')
+        wait = ('🔎 Перестановки <b>%s</b>: %d серий по 40 страниц портала, это до полутора минут…'
+                % (key[:3], len(series.perms(key[:3]))) if perm else
+                '🔎 Серия <b>%s</b>: читаю около 40 страниц портала, это 10–15 секунд…' % key if key.isalpha() else
                 '🔎 Цифры <b>%s</b>: читаю списки портала. Обычно это несколько секунд, а если на торгах сотни '
                 'номеров — до минуты…' % key)
         if mid:
@@ -796,13 +898,14 @@ def send_list(cid, region, key, fresh=False, page=0, mid=None):
             mid = (say(cid, wait).get('result') or {}).get('message_id')
         try:
             t, t0 = now(), time.time()
-            data = (series.collect(region, key, t, auction_digits()) if key.isalpha()
-                    else series.collect_digits(region, key, t))
+            data = (series.collect_perms(region, key[:3], t, auction_digits()) if perm else
+                    series.collect(region, key, t, auction_digits()) if key.isalpha() else
+                    series.collect_digits(region, key, t))
             hit = (time.time(), paginate(series.fmt(region, key, data, t)))
             log('LIST', region, key, '%.1f с, страниц %d' % (time.time() - t0, len(hit[1])))
         except Exception as e:
             log('list', region, key, e)
-            return show(cid, mid, 'Портал nomer.srs.kg не ответил, попробуй ещё раз через минуту.')
+            return show(cid, mid, fail_text())
         if len(LISTS) >= 300:
             LISTS.pop(min(LISTS, key=lambda k: LISTS[k][0]))
         LISTS[(region, key)] = hit
@@ -823,13 +926,15 @@ def nice_kb(region, cat, n, total):
     if total > 1:
         rows.append(([to(cat, n - 1, '◂ стр. %d' % n)] if n else [])
                     + ([to(cat, n + 1, 'стр. %d из %d ▸' % (n + 2, total))] if n + 1 < total else []))
-    marks = [to(c, 0, ('✅ ' if c == cat else '') + nice.CATS[c][0]) for c in nice.CATS]
+    marks = [to(c, 0, ('✅ ' if c == cat else '') + nice.CATS[c][0]) for c in nice.CATS]     # «Скоро» — последней
     rows += [marks[i:i + 2] for i in range(0, len(marks), 2)]
     return rows + [[{'text': '🔄 Обновить', 'callback_data': 'f|%s|%s' % (region, cat)}]]
 
 
 def send_nice(cid, region, cat='top', page=0, mid=None, fresh=False):
     """Красивые номера из свободной продажи: подборка cat. mid — сообщение, в котором листаем."""
+    if cat == 'soon':
+        return send_nice_soon(cid, region, page, mid)
     ttl = 60 if fresh else NICE_TTL
     old = lambda: region not in NICE or time.time() - NICE[region][0] > ttl
     if old():
@@ -847,11 +952,213 @@ def send_nice(cid, region, cat='top', page=0, mid=None, fresh=False):
                     log('NICE', region, '%d номеров, %.1f с' % (len(free), time.time() - t0))
         except Exception as e:
             log('nice', region, e)
-            return show(cid, mid, 'Портал nomer.srs.kg не ответил, попробуй ещё раз через минуту.')
+            return show(cid, mid, fail_text())
     _, at, free = NICE[region]
     pages = nice.pages(region, cat, free, at)
     page = max(0, min(page, len(pages) - 1))
     show(cid, mid, pages[page], nice_kb(region, cat, page, len(pages)))
+
+
+# ---------- календарь выходов (/soon) и сводки ----------
+
+SOON_FILE = os.path.join(DATA, 'soon.json')
+SOON = {}           # регион -> {'upto', 'n': история торгов номеров, 'cal': календарь, 'asked': когда спрашивали}
+SOON_LOCK = threading.Lock()        # календарь собирает кто-то один: остальные ждут и берут готовый
+SOON_JOB = {'busy': False, 'after': 0.0}
+SOON_WORDS = {'скоро', 'календарь', 'что выходит', 'выходят'}
+EVE_AT, EVE_PREP, EVE_END, NIGHT_AT, NIGHT_END = (21, 0), (20, 40), (23, 30), (0, 8), (2, 0)
+
+
+def soon_load():
+    try:
+        with open(SOON_FILE, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def soon_save():
+    """Записать память календаря. Зовётся под SOON_LOCK; верхний уровень копируем — cmd_soon дописывает 'asked'."""
+    snap = {r: dict(m) for r, m in list(SOON.items())}
+    os.makedirs(DATA, exist_ok=True)
+    tmp = SOON_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(snap, f, ensure_ascii=False)
+    os.replace(tmp, SOON_FILE)
+
+
+def soon_age(cal):
+    return (now() - dt.datetime.fromisoformat(cal['at'])).total_seconds() if cal else 1e9
+
+
+def soon_get(region, max_age, on_wait=None):
+    """Календарь региона не старше max_age секунд: готовый или собрать. on_wait(первый раз?) — пока собираем."""
+    cal = (SOON.get(region) or {}).get('cal')
+    if soon_age(cal) <= max_age:
+        return cal
+    if on_wait:
+        upto = (SOON.get(region) or {}).get('upto')
+        on_wait(not upto or now() - dt.datetime.fromisoformat(upto) > dt.timedelta(days=soon.BACK - 0.5))
+    with SOON_LOCK:
+        cal = (SOON.get(region) or {}).get('cal')
+        if soon_age(cal) <= max_age:
+            return cal
+        t0 = time.time()
+        cal = soon.build(region, now(), SOON)
+        SOON[region]['cal'] = cal
+        soon_save()
+        log('SOON', region, 'выходят %d, открыто страниц %d, торгов %d + %d, %.0f с' % (
+            len(cal['items']), cal['read'], cal['failed'], cal['planned'], time.time() - t0))
+        return cal
+
+
+def soon_kb(cid, region, n, total):
+    turn = lambda to, text: {'text': text, 'callback_data': 'k|%s|%d' % (region, to)}
+    rows = []
+    if total > 1:
+        rows.append(([turn(n - 1, '◂ стр. %d' % n)] if n else [])
+                    + ([turn(n + 1, 'стр. %d из %d ▸' % (n + 2, total))] if n + 1 < total else []))
+    sub = S.chat(cid).get('soon') == region
+    rows.append([{'text': '🔕 Не присылать по вечерам' if sub else '🌙 Присылать каждый вечер',
+                  'callback_data': 'd|%s|%d' % (region, n)},
+                 {'text': '🔄 Обновить', 'callback_data': 'K|' + region}])
+    return rows
+
+
+def cmd_soon(cid, region, page=0, mid=None, fresh=False):
+    """Календарь выходов региона. mid — сообщение, в котором листаем или обновляем."""
+    with S.lock:
+        SOON.setdefault(region, {})['asked'] = now().isoformat()
+
+    def wait(first):
+        nonlocal mid
+        text = ('🔎 Календарь выходов %s: читаю торги за неделю и страницы номеров. Для региона это первый раз — '
+                'до 10 минут, пришлю сюда. Дальше календарь обновляется за минуту-две.' % region if first else
+                '🔎 Обновляю календарь выходов %s: торги за неделю, минута-две…' % region)
+        if mid:
+            show(cid, mid, text)
+        else:
+            mid = (say(cid, text).get('result') or {}).get('message_id')
+
+    try:
+        cal = soon_get(region, 1800 if fresh else 6 * 3600, wait)
+    except Exception as e:
+        log('soon', region, e)
+        return show(cid, mid, fail_text())
+    pages = paginate(soon.fmt(region, cal, now()))
+    page = max(0, min(page, len(pages) - 1))
+    show(cid, mid, pages[page], soon_kb(cid, region, page, len(pages)))
+
+
+def soon_sub(cid, region, page, mid):
+    with S.lock:
+        ch = S.chat(cid)
+        on = ch.get('soon') != region
+        if on:
+            ch['soon'] = region
+        else:
+            ch.pop('soon', None)
+        S.touch()
+    if on:
+        say(cid, '🌙 Каждый вечер в 21:00 пришлю, какие номера %s выходят без аукциона этой ночью, а после 00:00 — '
+                 'что из них вышло и что уже забронировали. Отключить — та же кнопка в /soon.' % region_title(region))
+    cmd_soon(cid, region, page, mid)
+
+
+def soon_regions():
+    with S.lock:
+        return sorted({ch['soon'] for ch in S.d['chats'].values() if ch.get('soon')})
+
+
+def subscribers(region):
+    with S.lock:
+        return [int(k) for k, ch in S.d['chats'].items() if ch.get('soon') == region]
+
+
+def soon_evening(region):
+    """Вечер: собрать календарь, проверить по страницам, что выходит этой ночью, и в 21:00 разослать."""
+    cal = soon_get(region, 3600)
+    t = now()
+    syms = soon.tonight(region, cal, t)
+    day = t.date().isoformat()
+    with S.lock:
+        S.d.setdefault('tonight', {})[region] = {'date': (t.date() + dt.timedelta(days=1)).isoformat(), 'syms': syms}
+        S.touch()
+    at = dt.datetime.combine(t.date(), dt.time(*EVE_AT))
+    while now() < at:
+        time.sleep(5)
+    text = soon.evening(region, syms, cal, now())
+    with S.lock:
+        S.d.setdefault('soon_sent', {})['eve|' + region] = day
+        S.touch()
+    chats = subscribers(region)
+    for cid in chats:
+        say(cid, text, [[{'text': '⏳ Весь календарь', 'callback_data': 'o|' + region}]])
+    log('SOON вечер', region, 'выходят %d, чатов %d' % (len(syms), len(chats)))
+
+
+def soon_night(region):
+    """После полуночи: что из вечерней сводки вышло, забронировано, осталось на аукционе."""
+    with S.lock:
+        info = dict((S.d.get('tonight') or {}).get(region) or {})
+    text = soon.night_report(region, info.get('syms') or {}, now()) if info.get('syms') else None
+    with S.lock:
+        S.d.setdefault('soon_sent', {})['night|' + region] = now().date().isoformat()
+        S.touch()
+    chats = subscribers(region) if text else []
+    for cid in chats:
+        say(cid, text)
+    log('SOON ночь', region, 'номеров %d, чатов %d' % (len(info.get('syms') or {}), len(chats)))
+
+
+def soon_job(fn, region):
+    try:
+        fn(region)
+    except Exception as e:
+        SOON_JOB['after'] = time.time() + 600       # портал лежит — не долбим его каждую секунду
+        log('soon job', fn.__name__, region, e if isinstance(e, RuntimeError) else traceback.format_exc())
+    finally:
+        SOON_JOB['busy'] = False
+
+
+def soon_tick(t, pool):
+    """Раз в секунду из цикла слежения: пора ли вечерней сводке, ночному отчёту или обновить календарь."""
+    if SOON_JOB['busy'] or time.time() < SOON_JOB['after']:
+        return
+    hm = (t.hour, t.minute)
+    today = t.date().isoformat()
+    sent = S.d.get('soon_sent') or {}
+    regs = soon_regions()
+    job = None
+    if EVE_PREP <= hm < EVE_END:
+        job = next(((soon_evening, r) for r in regs if sent.get('eve|' + r) != today), None)
+        if not job:         # календари, которые спрашивали за две недели, держим свежими: иначе история устареет
+            old = (t - dt.timedelta(days=14)).isoformat()
+            job = next(((lambda r: soon_get(r, 3600), r) for r, m in sorted(SOON.items())
+                        if r not in regs and m.get('asked', '') > old
+                        and (m.get('cal') or {}).get('at', '') < today), None)
+    elif NIGHT_AT <= hm < NIGHT_END:
+        night = S.d.get('tonight') or {}
+        job = next(((soon_night, r) for r in regs
+                    if sent.get('night|' + r) != today and (night.get(r) or {}).get('date') == today), None)
+    if job:
+        SOON_JOB['busy'] = True
+        pool.submit(soon_job, *job)
+
+
+def send_nice_soon(cid, region, page, mid):
+    """Подборка «Скоро выйдут»: красивые из календаря выходов. Сам календарь здесь не собираем — это /soon."""
+    cal = (SOON.get(region) or {}).get('cal')
+    if not cal:
+        text = ('<b>%s</b> · %s\n\nКалендарь выходов для региона ещё не собран. Открой /soon%s — первый раз это до '
+                '10 минут, потом красивые из него появятся здесь.'
+                % (nice.CATS['soon'][0], region_title(region), '' if region == DEFAULT_REGION else ' ' + region[1]))
+        return show(cid, mid, text, nice_kb(region, 'soon', 0, 1))
+    items = soon.upcoming(cal, now())
+    pages = nice.pages(region, 'soon', {x['sym']: x['np'] for x in items}, dt.datetime.fromisoformat(cal['at']),
+                       {x['sym']: dt.date.fromisoformat(x['rel']) for x in items})
+    page = max(0, min(page, len(pages) - 1))
+    show(cid, mid, pages[page], nice_kb(region, 'soon', page, len(pages)))
 
 
 def show_plates(cid, plates):
@@ -875,7 +1182,7 @@ def on_message(m):
     cmd = cmd.split('@')[0].lower()
     if cmd == '/stats' and cid == ADMIN:
         return cmd_stats(cid)
-    if cmd.startswith('/') and cmd not in ('/start', '/help', '/list', '/sub', '/mode', '/region', '/blat'):
+    if cmd.startswith('/') and cmd not in ('/start', '/help', '/list', '/sub', '/mode', '/region', '/blat', '/soon'):
         # быстрый доступ: /777EEF и /02_777EEF — карточка, /EEF и /02_EEF — вся серия, /777 и /02_777 — все с цифрами
         q = cmd[1:].upper()
         mm = re.fullmatch(r'(?:(0[1-9])_)?(\d{3}[A-Z]{3})', q)
@@ -884,9 +1191,13 @@ def on_message(m):
         mm = re.fullmatch(r'(?:(0[1-9])_)?(%s)' % LIST_KEY, q)
         if mm:
             return send_list(cid, mm.group(1) or DEFAULT_REGION, mm.group(2))
-        return say(cid, HELP % region_title(region))
+        return say(cid, HELP % (region_title(region), BOT_NAME[0]))
+    if cmd == '/start' and re.fullmatch(r'(?:0[1-9]_)?\d{3}[A-Za-z]{3}', arg.strip()):
+        # ссылка t.me/бот?start=777KYH из карточки, отправленной в другой чат; без региона — 01, как у команд
+        q = arg.strip().upper()
+        return show_plates(cid, [(q[:2], q[3:]) if '_' in q else (DEFAULT_REGION, q)])
     if cmd in ('/start', '/help'):
-        say(cid, HELP % region_title(region))
+        say(cid, HELP % (region_title(region), BOT_NAME[0]))
         if cmd == '/start' and 'region' not in S.chat(cid):     # первый запуск — один раз спрашиваем регион
             cmd_region(cid, intro='Для начала выбери регион — в нём буду искать, когда регион не указан. '
                                   'Сменить потом: /region')
@@ -902,6 +1213,11 @@ def on_message(m):
         return send_nice(cid, '0' + mm.group(1) if mm else region)
     if text.lower() in NICE_WORDS:
         return send_nice(cid, region)
+    if cmd == '/soon':
+        mm = re.fullmatch(r'0?([1-9])', arg.strip())
+        return cmd_soon(cid, '0' + mm.group(1) if mm else region)
+    if text.lower() in SOON_WORDS:
+        return cmd_soon(cid, region)
     if cmd == '/mode':
         ch = S.chat(cid)
         ch['mode'] = 'photo' if ch.get('mode') != 'photo' else 'widget'
@@ -917,7 +1233,47 @@ def on_message(m):
              'или три цифры — <code>777</code>. /help')
 
 
+def deep(region, sym):
+    return sym if region == DEFAULT_REGION else '%s_%s' % (region, sym)
+
+
+def on_inline(q):
+    """Инлайн: «@бот 777 KYH» в любом чате — карточка номера, чтобы отправить её собеседнику."""
+    text, user = q.get('query') or '', q.get('from') or {}
+    with S.lock:
+        region = (S.d['chats'].get(str(user.get('id'))) or {}).get('region') or DEFAULT_REGION
+    plates = find_plates(text, region)[:3]
+    results = []
+    for region, sym in plates:
+        try:
+            p = srs.fetch_plate(region, sym, timeout=8, tries=1)
+        except Exception:
+            continue
+        if not p['ok']:
+            results.append({'type': 'article', 'id': '%s-%s' % (region, sym), 'title': '%s KG %s %s' % (region, sym[:3], sym[3:]),
+                            'description': p['msg'], 'input_message_content': {
+                                'message_text': '<b>%s KG %s %s</b>\n%s' % (region, sym[:3], sym[3:], html.escape(p['msg'])),
+                                'parse_mode': 'HTML'}})
+            continue
+        c = card.build(p, now())
+        results.append({
+            'type': 'article', 'id': '%s-%s' % (region, sym), 'title': c['title'], 'description': c['head'],
+            'input_message_content': {'message_text': card.caption(c, links=False), 'parse_mode': 'HTML',
+                                      'link_preview_options': {'is_disabled': True}},
+            'reply_markup': {'inline_keyboard': [[
+                {'text': '🌐 Страница номера', 'url': c['url']},
+                {'text': '🤖 Открыть в боте', 'url': 'https://t.me/%s?start=%s' % (BOT_NAME[0], deep(region, sym))}]]}})
+    payload = {'inline_query_id': q['id'], 'results': results, 'cache_time': 30}
+    if not plates:
+        payload['button'] = {'text': 'Напиши номер, например 777 KYH', 'start_parameter': 'help'}
+    r = tg('answerInlineQuery', payload)
+    if plates:
+        log('INLINE', user.get('id'), who(user), '|', ' '.join(text.split())[:60], '' if r.get('ok') else r.get('description'))
+
+
 def on_callback(q):
+    if 'message' not in q:      # кнопка под сообщением, отправленным через инлайн в чужой чат: у нас таких нет
+        return tg('answerCallbackQuery', {'callback_query_id': q['id']})
     cid = q['message']['chat']['id']
     mid = q['message']['message_id']
     act, _, rest = (q.get('data') or '').partition('|')
@@ -941,6 +1297,15 @@ def on_callback(q):
         mm = re.fullmatch(r'(0[1-9])\|(%s)\|(\d{1,3})' % LIST_KEY, rest)
         done()
         return send_list(cid, mm.group(1), mm.group(2), page=int(mm.group(3)), mid=mid) if mm else None
+    if act in ('k', 'K', 'o', 'd'):     # календарь: k — листать, K — обновить, o — открыть новым сообщением, d — сводка
+        mm = re.fullmatch(r'(0[1-9])(?:\|(\d{1,3}))?', rest)
+        done({'K': 'Обновляю…', 'd': 'Готово'}.get(act, '') if mm else '')
+        if not mm:
+            return None
+        region, page = mm.group(1), int(mm.group(2) or 0)
+        if act == 'd':
+            return soon_sub(cid, region, page, mid)
+        return cmd_soon(cid, region, page, None if act == 'o' else mid, fresh=act == 'K')
     if act in ('b', 'f'):       # красивые номера: регион|подборка|страница; f — перечитать портал
         mm = re.fullmatch(r'(0[1-9])\|(%s)(?:\|(\d{1,3}))?' % '|'.join(nice.CATS), rest)
         done('Обновляю…' if act == 'f' else '')
@@ -992,7 +1357,11 @@ def main():
     me = tg('getMe')
     if not me.get('ok'):
         sys.exit('getMe: %s' % me.get('description'))
-    log('бот @%s, номеров под слежением %d, масок %d' % (me['result']['username'], len(S.d['watch']), len(S.d['masks'])))
+    BOT_NAME[0] = me['result']['username']
+    SOON.update(soon_load())
+    log('бот @%s, номеров под слежением %d, масок %d, инлайн %s' % (
+        BOT_NAME[0], len(S.d['watch']), len(S.d['masks']), 'включён' if me['result'].get('supports_inline_queries')
+        else 'выключен (BotFather → /setinline)'))
     try:
         t0 = time.time()
         ok = srs.fetch_plate('01', '777AAA', timeout=15, tries=2)['ok']
@@ -1000,6 +1369,7 @@ def main():
     except Exception as e:
         log('ПОРТАЛ НЕ ОТВЕЧАЕТ отсюда:', e)
     tg('setMyCommands', {'commands': [
+        {'command': 'soon', 'description': 'Скоро без аукциона'},
         {'command': 'blat', 'description': 'Красивые номера'},
         {'command': 'list', 'description': 'За чем слежу'},
         {'command': 'sub', 'description': 'Маска: /sub 777 или /sub HAH'},
@@ -1015,12 +1385,14 @@ def main():
                 on_message(u['message'])
             elif 'callback_query' in u:
                 on_callback(u['callback_query'])
+            elif 'inline_query' in u:
+                on_inline(u['inline_query'])
         except Exception:
             log('update', traceback.format_exc())
 
     while True:
         r = tg('getUpdates', {'offset': S.d.get('offset', 0), 'timeout': 50,
-                              'allowed_updates': ['message', 'callback_query']}, timeout=70)
+                              'allowed_updates': ['message', 'callback_query', 'inline_query']}, timeout=70)
         if not r.get('ok'):
             log('getUpdates', r.get('description'))
             time.sleep(3)

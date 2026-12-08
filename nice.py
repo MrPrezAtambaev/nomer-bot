@@ -20,7 +20,10 @@ CATS = {
     'name': ('🙋 Имена', 'Буквы — имя.'),
     'auto': ('🚗 Авто', 'Марки, модели, автожаргон.'),
     'cool': ('⭐️ Статус', 'Бренды, клубы, сокращения.'),
+    'soon': ('⏳ Скоро выйдут', 'Аукционные номера с красивыми буквами, которые по прогнозу выйдут без аукциона '
+                              'в ближайшие дни. Цена — без аукциона.'),
 }
+FREE_CATS = [c for c in CATS if c != 'soon']     # подборки из списка свободных; «Скоро» — из календаря выходов
 
 # Словарь букв. Основа — страница владельца «Номера 01 Бишкек» и её cur.py (17.11.2026), остальное добавлено 24.11.2026
 # по списку свободных. Часть слов читается кириллицей (HYP — НУР). Запрещённых порталом сочетаний здесь нет — проверено.
@@ -137,6 +140,8 @@ def fits(cat, sym, price):
         return s[0] == s[1] == s[2]
     if cat in WORDS:
         return s in DICT and DICT[s][0] == cat
+    if cat == 'soon':       # цифры у них все аукционные, то есть сильные; отбираем по буквам
+        return letters(s)[0] >= 34
     # top и cheap: и цифры, и буквы чем-то хороши; одни сильные цифры со случайными буквами — это «Цифры»
     return digits(n)[0] >= 14 and letters(s)[0] >= 34 and (cat == 'top' or price <= CHEAP)
 
@@ -157,17 +162,25 @@ def pick(cat, free):
     return [(sym, price, note) for (_, note), sym, price in rows]
 
 
-def pages(region, cat, free, at):
-    """Страницы подборки для Telegram (HTML). at — когда собран список свободных."""
+def pages(region, cat, free, at, when=None):
+    """Страницы подборки для Telegram (HTML). at — когда собран список. when — для «Скоро»: {sym: дата выхода}."""
     rows = pick(cat, free)
+    if when:                # скорые — по дате выхода, внутри дня — от самых красивых
+        rows.sort(key=lambda r: when[r[0]])
     head = '<b>%s</b> · %s %s\n%s' % (CATS[cat][0], region, srs.REGIONS[region], CATS[cat][1])
-    tail = '\n\nВсе — свободная продажа без аукциона, цена в сомах. Список на %s. Нажми на номер — пришлю карточку.' \
-        % at.strftime('%H:%M')
+    if cat == 'soon':
+        tail = ('\n\nВыходят в 00:00 указанного дня, если их не купят на торгах; прогноз ошибается примерно в 2%% '
+                'случаев. Календарь на %s, весь — /soon. Нажми на номер — карточка с кнопкой «Следить».'
+                % at.strftime('%d.%m %H:%M'))
+    else:
+        tail = '\n\nВсе — свободная продажа без аукциона, цена в сомах. Список на %s. Нажми на номер — пришлю карточку.' \
+            % at.strftime('%H:%M')
     if not rows:
-        return [head + '\n\nСейчас таких свободных номеров нет.' + tail]
+        return [head + '\n\nСейчас таких %s нет.' % ('в календаре' if cat == 'soon' else 'свободных номеров') + tail]
     out = []
     for i in range(0, len(rows), PER_PAGE):
-        lines = ['%s — %s%s' % (card.pcmd(region, sym), card.money(price), ' · ' + note if note else '')
+        lines = ['%s — %s%s%s' % (card.pcmd(region, sym), card.money(price), ' · ' + note if note else '',
+                                  ' · выйдет %s' % card.dm(when[sym], at) if when else '')
                  for sym, price, note in rows[i:i + PER_PAGE]]
         out.append('%s\n\n%s%s' % (head, '\n'.join(lines), tail))
     return out

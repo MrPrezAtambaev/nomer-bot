@@ -7,6 +7,8 @@ Wants=network-online.target
 User=nomerbot
 WorkingDirectory=/opt/nomer-bot
 Environment=PYTHONUNBUFFERED=1
+# меньше «арен» glibc на потоки: память, освобождённая в разных потоках, не оседает в каждой своей (рост 18→147 МБ за 2 недели)
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/usr/bin/python3 /opt/nomer-bot/bot.py
 Restart=always
 RestartSec=5

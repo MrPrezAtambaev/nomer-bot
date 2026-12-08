@@ -25,10 +25,12 @@ import srs       # noqa: E402
 REAL_FREE, REAL_AUCTIONS, REAL_ALL = srs.fetch_free, srs.fetch_auctions, srs.fetch_all_free      # дальше их подменяют
 
 sent = []
+last = {}       # метод Telegram -> последний payload
 
 
 def fake_tg(method, payload=None, files=None, timeout=60):
     p = payload or {}
+    last[method] = p
     sent.append((method, p.get('text') or p.get('caption') or ''))
     if method == 'sendWidget':
         return {'ok': False, 'description': 'Bad Request: INPUT_MEDIA_WIDGET_NOT_ALLOWED'}
@@ -305,7 +307,7 @@ t = texts()
 assert calls == [('all', '01')] and 'читаю все' in t[0] and t[-1].count('/100') == nice.PER_PAGE, (calls, t)
 cb('b|01|num|2')
 assert texts()[-1].count('/100') == 60 - 2 * nice.PER_PAGE
-assert [len(k) for k in bot.nice_kb('01', 'num', 1, 3)] == [2] + [2] * 5 + [1] and len(bot.nice_kb('01', 'top', 0, 1)) == 6
+assert [len(k) for k in bot.nice_kb('01', 'num', 1, 3)] == [2] + [2] * 5 + [1, 1] and len(bot.nice_kb('01', 'top', 0, 1)) == 7
 assert all(len(b['callback_data']) <= 64 for k in bot.nice_kb('01', 'num', 1, 3) for b in k)
 for bad in ('b|01|xxx|0', 'b|10|top|0', 'b|01|top|0|0', 'f|', 'b|'):
     cb(bad)
@@ -341,6 +343,175 @@ os.remove(os.path.join(TMP, 'state.json'))
 os.environ['STATE_SEED'] = base64.b64encode(json.dumps({'watch': {'01-111HAH': {'chats': [5]}}, 'offset': 7}).encode()).decode()
 st = bot.Store()
 assert list(st.d['watch']) == ['01-111HAH'] and st.d['offset'] == 7
+
+# «500 сом» — цена, а не номер; «500 СОМ» и «500 COM» — номер
+assert bot.find_plates('отдам за 500 сом') == [] and bot.find_plates('500сом, торг') == []
+assert bot.find_plates('500 СОМ') == [('01', '500COM')] == bot.find_plates('500 COM')
+
+# перестановки букв: кнопка под серией, один список на все серии из тех же букв
+assert series.perms('VVY') == ['VVY', 'VYV', 'YVV'] and len(series.perms('BQR')) == 6 and series.perms('AAA') == ['AAA']
+assert [b['callback_data'] for b in bot.list_kb('01', 'EEF', 0, 1)[-1]] == ['s|01|EEF*']
+assert bot.list_kb('01', 'AAA', 0, 1)[-1][0]['callback_data'] == 'm|01|AAA'          # одинаковые буквы — переставлять нечего
+assert [[b['callback_data'] for b in r] for r in bot.list_kb('01', 'EEF*', 0, 1)] == [['s|01|EEF*']]
+import importlib  # noqa: E402
+series_real = importlib.reload(series)          # выше series.collect подменён заглушкой — берём настоящий
+srs.fetch_free = lambda r, d='', s='', status='notSold': {'012%s' % s: 12000} if s == 'VYV' else {}
+srs.fetch_plate = lambda region, sym, timeout=20, tries=3: (
+    {'ok': False, 'msg': 'запрещено', 'region': region, 'sym': sym} if sym[3:] == 'YVV' else
+    plate(sym=sym, status='in_auction', auctions=[auc('22.12.2026 12:55', 'planned')]) if sym[:3] == '001'
+    else plate(sym=sym, type='plain', status='sold', price=42000))
+data = series_real.collect_perms('01', 'VVY', NOW[0], ['001', '222'])
+text = series_real.fmt('01', 'VVY*', data, NOW[0])
+assert data['bad'] == ['YVV'] and len(data['auc']) == 2, data
+for part in ('<b>Перестановки VVY</b>', 'Серии: /VVY /VYV\n', 'Свободны без аукциона — 1<', '/012VYV', 'На аукционе — 2<',
+             '/001VVY /001VYV', 'Запрещённые сочетания букв: YVV'):
+    assert part in text, (part, text)
+text = series_real.fmt('01', 'VVY', series_real._blank({}), NOW[0])
+assert text.endswith('Те же буквы в другом порядке: /VYV /YVV'), text
+bot.LISTS.clear()
+bot.series = series_real
+calls.clear()
+srs.fetch_free = lambda r, d='', s='', status='notSold': (calls.append(s) or {})
+cb('s|01|VVY*')
+t = texts()
+assert 'Перестановки <b>VVY</b>: 3 серий' in t[0] and '<b>Перестановки VVY</b>' in t[-1] and calls == ['VVY', 'VYV'], (t, calls)
+cb('p|01|VVY*|0')
+assert '<b>Перестановки VVY</b>' in texts()[-1] and calls == ['VVY', 'VYV']          # листание — из памяти
+
+# календарь выходов: торги за неделю + история номера со страницы, дальше история из памяти
+NOW[0] = dt.datetime(2026, 12, 8, 20, 40)
+hai = ['07.12.2026 12:00', '16.11.2026 12:15', '26.10.2026 14:50', '05.10.2026 16:00', '14.09.2026 15:20']
+bbb = ['16.11.2026 11:00', '26.10.2026 11:00', '05.10.2026 11:00', '14.09.2026 11:00']
+row = lambda sym, at, verif=0: {'sym': sym, 'start': 62000, 'at': srs.ts(at), 'verif': verif, 'total': verif}
+F = [[row('001HAI', hai[0]), row('100CCC', '02.12.2026 10:00'), row('888DDD', '01.12.2026 10:00')]]
+P = [[row('555EEE', '09.12.2026 10:00'), row('777BBB', '11.12.2026 10:00', 2)]]
+srs.fetch_auctions = lambda r, d='', s='', status=1, since=None, until=None: copy.deepcopy(
+    F[0] if status == srs.AUC_FAILED else P[0])
+pages_ = {'001HAI': plate(auctions=[auc(x, 'failed') for x in hai]),
+          '777BBB': plate(sym='777BBB', status='in_auction', auctions=[auc('11.12.2026 10:00', 'planned', 2, 3)]
+                          + [auc(x, 'failed') for x in bbb]),
+          '100CCC': plate(sym='100CCC', auctions=[auc('02.12.2026 10:00', 'failed')]),
+          '555EEE': plate(sym='555EEE', status='in_auction', auctions=[auc('09.12.2026 10:00', 'planned')]),
+          '888DDD': plate(sym='888DDD', type='plain', status='free', price2=49600)}
+srs.fetch_plate = lambda region, sym, timeout=20, tries=3: (calls.append(sym) or copy.deepcopy(pages_[sym]))
+calls.clear()
+bot.SOON.clear()
+msg('/soon')
+t = texts()
+assert 'первый раз' in t[0] and sorted(calls) == sorted(pages_), (t, calls)
+cal = bot.SOON['01']['cal']
+assert [(x['sym'], x['rel'], x['kind'], x['v2']) for x in cal['items']] == [
+    ('001HAI', '2026-12-14', 'done', False), ('777BBB', '2026-12-14', 'if', True)], cal['items']
+for part in ('<b>⏳ Скоро без аукциона</b> · 01', '📅 <b>14.12, пн, 00:00</b> — 2', 'торги закончились — 1:',
+             '<b>49 600</b>: /001HAI', 'если не купят на торгах 11.12 — 1:', '/777BBB ⚠', '🌙 Присылать'):
+    assert part in t[-1] + str(last['editMessageText']), (part, t[-1])
+assert bot.SOON['01']['n']['888DDD'].get('x') == 'free'                              # вышедший — не кандидат
+# назавтра: страницы открываем только новым номерам, история старых дописывается из списков
+NOW[0] = dt.datetime(2026, 12, 9, 20, 40)
+F[0].append(row('070NEW', '09.12.2026 10:00'))
+pages_['070NEW'] = plate(sym='070NEW', auctions=[auc('09.12.2026 10:00', 'failed')])
+calls.clear()
+cb('K|01')
+assert calls == ['070NEW'] and len(bot.SOON['01']['cal']['items']) == 2, calls
+assert os.path.exists(bot.SOON_FILE) and json.load(open(bot.SOON_FILE))['01']['upto'] == '2026-12-09T20:40:00'
+calls.clear()
+cb('k|01|0')
+assert not calls and '14.12' in texts()[-1]                                           # листание — без портала
+# подписка на сводку, вечер 13.12: проверка по страницам и рассылка в 21:00; после полуночи — что вышло
+cb('d|01|0')
+t = texts()
+assert 'в 21:00' in t[0] and '🔕 Не присылать' in str(last['editMessageText']), t
+assert bot.soon_regions() == ['01']
+NOW[0] = dt.datetime(2026, 12, 13, 20, 39)
+jobs = []
+fake_pool = type('P', (), {'submit': staticmethod(lambda fn, *a: jobs.append(a))})
+bot.soon_tick(NOW[0], fake_pool)
+assert not jobs
+NOW[0] = dt.datetime(2026, 12, 13, 21, 0)
+bot.soon_tick(NOW[0], fake_pool)
+assert jobs and jobs[0][0] is bot.soon_evening, jobs
+bot.SOON_JOB['busy'] = False
+pages_['777BBB'] = plate(sym='777BBB', auctions=[auc('11.12.2026 10:00', 'failed')] + [auc(x, 'failed') for x in bbb])
+F[0].append(row('777BBB', '11.12.2026 10:00'))           # торги 11.12 не состоялись: теперь он в списке несостоявшихся
+P[0] = []
+bot.soon_evening('01')
+t = texts()
+assert len(t) == 1 and 'выйдут 2</b>' in t[0] and '/001HAI /777BBB' in t[0] and 'o|01' in str(last['sendMessage']), t
+assert bot.S.d['tonight']['01'] == {'date': '2026-12-14', 'syms': {'001HAI': 49600, '777BBB': 49600}}
+jobs.clear()
+bot.soon_tick(NOW[0], fake_pool)
+assert not jobs                                                                       # сегодня уже разослали
+NOW[0] = dt.datetime(2026, 12, 14, 0, 8)
+bot.soon_tick(NOW[0], fake_pool)
+assert jobs and jobs[0][0] is bot.soon_night, jobs
+bot.SOON_JOB['busy'] = False
+pages_['001HAI'] = plate(type='plain', status='free', price2=49600)
+pages_['777BBB'] = plate(sym='777BBB', type='plain', status='booked', price2=49600,
+                         bookings=[{'sum': 49600, 'at': '14.12.2026 00:01', 'due': '15.12.2026 00:01', 'paid': False}])
+bot.soon_night('01')
+t = texts()
+assert len(t) == 1 and 'Свободны — 1' in t[0] and '/001HAI' in t[0] and '/777BBB — бронь 00:01' in t[0], t
+cb('o|01')
+assert sent[-1][0] == 'sendMessage' and '⏳ Скоро без аукциона' in texts()[-1]       # из сводки — новым сообщением
+# «Скоро выйдут» в /blat: красивые буквы из календаря
+NOW[0] = dt.datetime(2026, 12, 9, 21, 0)
+bot.SOON['01']['cal']['items'].append({'sym': '777NAN', 'rel': '2026-12-12', 'kind': 'done', 'last': '', 'start': 62000,
+                                       'np': 49600, 'v2': False})
+cb('b|01|soon|0')
+t = texts()[-1]
+assert '/777NAN — 49 600 · нан, хлеб · тройка · выйдет 12.12' in t and '/001HAI' not in t, t
+bot.SOON.clear()
+cb('b|01|soon|0')
+assert 'ещё не собран' in texts()[-1]
+srs.fetch_auctions = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('nomer.srs.kg: HTTP 502'))
+msg('/soon')
+assert 'не ответил' in texts()[-1]
+
+# инлайн: «@бот 777 KYH» в чужом чате — карточка без команд бота, со ссылкой «открыть в боте»
+srs.fetch_plate = lambda region, sym, timeout=20, tries=3: plate(sym=sym, region=region, type='plain', status='free', price=42000)
+bot.on_inline({'id': 'iq', 'query': '02 777 kyh', 'from': {'id': CID}})
+r = last['answerInlineQuery']['results']
+assert len(r) == 1 and r[0]['title'] == '02 KG 777 KYH' and 'Свободен' in r[0]['description'], r
+assert '/KYH' not in r[0]['input_message_content']['message_text'] and 'start=02_777KYH' in str(r[0]['reply_markup'])
+bot.on_inline({'id': 'iq', 'query': 'привет', 'from': {'id': CID}})
+assert last['answerInlineQuery']['results'] == [] and 'button' in last['answerInlineQuery']
+calls.clear()
+srs.fetch_plate = lambda region, sym, timeout=20, tries=3: (calls.append((region, sym)) or plate(sym=sym))
+for text_, want in [('/start 02_777KYH', ('02', '777KYH')), ('/start 777kyh', ('01', '777KYH'))]:
+    calls.clear()
+    msg(text_)
+    assert calls == [want], (text_, calls)
+texts()
+assert bot.on_callback({'id': 'q', 'data': 'c|01|777KYH'})['ok']                        # кнопка инлайн-сообщения
+
+# портал лежит: человеку — с какого времени, владельцу — одно сообщение о сбое и одно, когда ожил
+srs.health(True)
+try:
+    srs.parse_plate('<html><body>Сервис временно недоступен</body></html>', '01', '777AAA')
+    raise AssertionError('страница без данных — это сбой портала')
+except RuntimeError:
+    pass
+assert 0 <= srs.down_for() < 5 and bot.fail_text().startswith('Портал nomer.srs.kg не ответил')
+srs._down['since'] -= 3600
+bot.DOWN['told'] = None
+bot.portal_alert()
+t = texts()
+assert len(t) == 1 and 'не отвечает с' in t[0] and 'не отвечает с' in bot.fail_text(), t
+bot.portal_alert()
+assert not texts()
+assert srs.parse_plate('summary:"Туура эмес аймак"', '10', '777AAA')['ok'] is False and srs.down_for() == 0
+bot.portal_alert()
+assert 'снова отвечает' in texts()[0]
+real_request = srs._request
+srs._request = lambda *a, **k: '<html>502 Bad Gateway</html>'
+try:
+    srs._List('plates')
+    raise AssertionError('список без формы — это сбой портала')
+except RuntimeError as e:
+    assert 'без формы' in str(e), e
+srs._request = real_request
+srs.health(True)
+bot.housekeeping()
 
 # ---------- клиент портала: списки одной сессией (поддельный портал, сеть не нужна) ----------
 
@@ -515,6 +686,16 @@ r, log = portal(REAL_AUCTIONS, '01', '070', '', srs.AUC_FAILED, dt.datetime(2026
 assert [a['sym'] for a in r] == [sym('F', i) for i in range(13)] and log == 'set page page', (r, log)   # с начала!
 r, log = portal(REAL_AUCTIONS, '01', '123')
 assert r == [] and log == 'set page', (r, log)
+# весь регион за неделю: окно по датам, длинное — в четыре сессии вперемешку, без повторов и пропусков
+hour = lambda n: (dt.datetime(2026, 12, 8, 20, 0) - dt.timedelta(hours=n)).strftime('%d.%m.%Y %H:%M')
+ahead = lambda n: (dt.datetime(2026, 12, 8, 20, 0) + dt.timedelta(hours=n)).strftime('%d.%m.%Y %H:%M')
+PORTAL.data.update({('auctions', '02', '9', '', ''): [('%03dFAL' % i, hour(i)) for i in range(600)],
+                    ('auctions', '02', '1', '', ''): [('%03dPLN' % i, ahead(i)) for i in range(600)]})
+r, log = portal(REAL_AUCTIONS, '02', '', '', srs.AUC_FAILED, dt.datetime(2026, 11, 30, 20, 0))
+assert [a['sym'] for a in r] == ['%03dFAL' % i for i in range(193)] and log.count('set') == 3, (len(r), log)     # 20 страниц окна — три сессии
+assert log.count('page') <= 24, log                                   # 20 страниц окна + край у каждой сессии
+r, log = portal(REAL_AUCTIONS, '02', '', '', srs.AUC_PLANNED, None, dt.datetime(2026, 12, 12, 20, 0))
+assert [a['sym'] for a in r] == ['%03dPLN' % i for i in range(97)], (len(r), log)
 assert len(srs._pool['auctions']) == 1, srs._pool
 assert len(srs._pool['http']) == 1, srs._pool        # одно соединение на всё
 
@@ -556,7 +737,7 @@ assert A.calls == ['getUpdates'] and [c.name for c in bot._tg_idle] == ['B', 'A'
 bot._tg_post('sendMessage', b'{}', 'application/json', 5)
 assert A.calls == ['getUpdates', 'sendMessage'] and B.calls == [], (A.calls, B.calls)
 real_conn = bot.http.client.HTTPSConnection
-bot.http.client.HTTPSConnection = lambda host, timeout=None: FakeConn('new')
+bot.http.client.HTTPSConnection = lambda host, timeout=None, context=None: FakeConn('new' if context is srs.CTX else 'own ctx')
 bot._tg_idle[:] = [FakeConn('old', dead=True)]
 assert bot._tg_post('sendMessage', b'{}', 'application/json', 5)[0] == 200
 assert [c.name for c in bot._tg_idle] == ['new'] and bot._tg_idle[0].calls == ['sendMessage'], bot._tg_idle
