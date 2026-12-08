@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.request
 import uuid
 import zoneinfo
 from concurrent.futures import ThreadPoolExecutor
@@ -293,6 +294,17 @@ def norm(text):
     return (text or '').upper().translate(CYR)
 
 
+NAME = re.compile(r'[A-Z]{2}(?: ?[A-Z0-9])*')      # именной: латиница и цифры, в начале не меньше двух букв
+NAME_MAX = 10       # длины правила не задают; длиннее на знак не влезает крупно
+NAME_WAIT = {}      # чат -> когда спросили текст именного номера (после /name без текста)
+
+
+def name_text(raw):
+    """Текст именного номера из ввода (VIP 01, lexus). -> строка или None, если так нельзя."""
+    t = ' '.join(norm(raw).split())
+    return t if NAME.fullmatch(t) and len(t) <= NAME_MAX else None
+
+
 def find_plates(text, region=DEFAULT_REGION):
     out = []
     for m in PLATE.finditer(norm(MONEY.sub(r'\1   ', text or ''))):
@@ -340,6 +352,32 @@ def keyboard(c, cid):
     return rows
 
 
+PLATE_FONT_URL = srs.BASE + '/javax.faces.resource/EuroPlate.ttf.xhtml?ln=fonts'
+
+
+def plate_font():
+    """Шрифт номерного знака «Euro Plate» — тот, которым рисует портал. Кладём в data/ с самого портала: в репозиторий
+    его не кладём — он чужой (© Andy Hoppe, All Rights Reserved). Не скачался — номер рисуется запасным шрифтом."""
+    path = os.path.join(DATA, 'EuroPlate.ttf')
+    if path in render.PLATE_FONTS:
+        return
+    if not os.path.exists(path):
+        try:
+            req = urllib.request.Request(PLATE_FONT_URL, headers={'User-Agent': srs.UA})
+            data = urllib.request.urlopen(req, timeout=20, context=srs.CTX).read()
+            if data[:4] != b'\x00\x01\x00\x00' or len(data) < 4000:
+                raise ValueError('пришёл не шрифт, %d байт' % len(data))
+            os.makedirs(DATA, exist_ok=True)
+            with open(path + '.tmp', 'wb') as f:
+                f.write(data)
+            os.replace(path + '.tmp', path)
+            log('шрифт номера скачан с портала')
+        except Exception as e:
+            log('шрифт номера не скачан:', e)
+            return
+    render.PLATE_FONTS.insert(0, path)
+
+
 WIDGET_OFF = [0.0]      # до какого времени не пробовать виджеты: Telegram пока пускает к ним не всех ботов
 
 
@@ -376,6 +414,41 @@ def send_card(cid, region, sym, extra=None, p=None):
         log('sendPhoto', cid, r.get('description'))
     say(cid, cap, kb['inline_keyboard'])
     return p, c
+
+
+NAME_RULES = ('Латинские буквы и цифры, в начале не меньше двух букв, до %d знаков: <code>/name LEXUS</code>, '
+              '<code>/name VIP 01</code>, другой регион — <code>/name 02 LEXUS</code>.' % NAME_MAX)
+
+
+def send_name(cid, region, raw):
+    """Именной номер картинкой — как он будет выглядеть. Проверить его на портале нельзя: там только 3 цифры + 3 буквы."""
+    name = name_text(raw)
+    if not name:
+        return say(cid, 'Так именной номер не напишешь. ' + NAME_RULES)
+    cap = ('<b>Именной номер %s KG %s</b> — примерно так он будет выглядеть.\n\n'
+           'Правила: латинские буквы и цифры, в начале не меньше двух букв; нельзя сокращения названий госорганов, '
+           'непристойное и призывы к насилию. Свободен ли — бот не проверит: портал ищет только обычные номера '
+           '(3 цифры + 3 буквы). Именные продаёт «Инфоком» при ГРС; в 2017–2018 такой стоил 100 000 сом.'
+           ) % (region, html.escape(name))
+    img = render.name_png(region, name)
+    if img:
+        r = tg('sendPhoto', {'chat_id': cid, 'caption': cap, 'parse_mode': 'HTML'},
+               files={'photo': ('%s.png' % name.replace(' ', '_'), img, 'image/png')})
+        if r.get('ok'):
+            return
+        log('sendPhoto', cid, r.get('description'))
+    say(cid, cap)
+
+
+def cmd_name(cid, region, arg):
+    """/name LEXUS, /name 02 VIP 01; /name без текста — следующим сообщением ждём текст."""
+    mm = re.fullmatch(r'0?([1-9])\s+(\S.*)', arg.strip())
+    if mm:
+        region, arg = '0' + mm.group(1), mm.group(2)
+    if arg.strip():
+        return send_name(cid, region, arg)
+    NAME_WAIT[cid] = time.time()
+    say(cid, 'Напиши, какой именной номер показать. ' + NAME_RULES)
 
 
 # ---------- слежение за номером ----------
@@ -643,6 +716,7 @@ def housekeeping():
     mb = rss_mb()
     if mb is not None:
         log('MEM %d МБ' % mb)
+    plate_font()            # при запуске портал мог лежать — пробуем ещё раз
 
 
 def watcher():
@@ -723,6 +797,7 @@ HELP = (
     'что выходит этой ночью, после 00:00 — что вышло и что уже забронировали.\n'
     '/blat — красивые номера, которые можно купить прямо сейчас: лучшие, недорогие, зеркальные, слова, имена, авто, '
     'а также красивые из тех, что скоро выйдут\n'
+    '/name LEXUS — как будет выглядеть именной номер\n'
     '/sub 777 — сообщать о любых свободных номерах без аукциона с цифрами 777. '
     'Ещё так: <code>/sub HAH</code>, <code>/sub 02 001</code>, <code>/sub 777 HAH</code>\n'
     '/list — за чем слежу, там же отписка\n'
@@ -1180,9 +1255,12 @@ def on_message(m):
     region = region_of(cid)
     cmd, _, arg = text.partition(' ')
     cmd = cmd.split('@')[0].lower()
+    if NAME_WAIT.pop(cid, 0) > time.time() - 600 and not cmd.startswith('/'):
+        mm = re.fullmatch(r'0?([1-9])\s+(\S.*)', text)
+        return send_name(cid, '0' + mm.group(1) if mm else region, mm.group(2) if mm else text)
     if cmd == '/stats' and cid == ADMIN:
         return cmd_stats(cid)
-    if cmd.startswith('/') and cmd not in ('/start', '/help', '/list', '/sub', '/mode', '/region', '/blat', '/soon'):
+    if cmd.startswith('/') and cmd not in ('/start', '/help', '/list', '/sub', '/mode', '/region', '/blat', '/soon', '/name'):
         # быстрый доступ: /777EEF и /02_777EEF — карточка, /EEF и /02_EEF — вся серия, /777 и /02_777 — все с цифрами
         q = cmd[1:].upper()
         mm = re.fullmatch(r'(?:(0[1-9])_)?(\d{3}[A-Z]{3})', q)
@@ -1213,6 +1291,8 @@ def on_message(m):
         return send_nice(cid, '0' + mm.group(1) if mm else region)
     if text.lower() in NICE_WORDS:
         return send_nice(cid, region)
+    if cmd == '/name':
+        return cmd_name(cid, region, arg)
     if cmd == '/soon':
         mm = re.fullmatch(r'0?([1-9])', arg.strip())
         return cmd_soon(cid, '0' + mm.group(1) if mm else region)
@@ -1229,8 +1309,10 @@ def on_message(m):
     mm = SERIES_IN.fullmatch(norm(text).strip()) or DIGITS_IN.fullmatch(norm(text).strip())
     if mm:
         return send_list(cid, (mm.group(1) or region).zfill(2), mm.group(2))
+    if text.isascii() and len(text.replace(' ', '')) >= 4 and name_text(text):
+        return send_name(cid, region, text)        # LEXUS, VIP 01 — похоже на именной: покажем его
     say(cid, 'Не вижу номера. Пришли номер — <code>888 KYH</code>, три буквы серии — <code>EEF</code> — '
-             'или три цифры — <code>777</code>. /help')
+             'или три цифры — <code>777</code>. Именной — <code>/name LEXUS</code>. /help')
 
 
 def deep(region, sym):
@@ -1348,6 +1430,7 @@ def on_callback(q):
 def main():
     if not TOKEN:
         sys.exit('нет BOT_TOKEN (окружение или .env)')
+    plate_font()
     if len(sys.argv) > 2 and sys.argv[1] == 'card':
         cid = int(sys.argv[2])
         for region, sym in find_plates(' '.join(sys.argv[3:])):
@@ -1371,6 +1454,7 @@ def main():
     tg('setMyCommands', {'commands': [
         {'command': 'soon', 'description': 'Скоро без аукциона'},
         {'command': 'blat', 'description': 'Красивые номера'},
+        {'command': 'name', 'description': 'Именной номер: /name LEXUS'},
         {'command': 'list', 'description': 'За чем слежу'},
         {'command': 'sub', 'description': 'Маска: /sub 777 или /sub HAH'},
         {'command': 'region', 'description': 'Регион по умолчанию'},

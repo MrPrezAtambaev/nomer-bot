@@ -348,6 +348,27 @@ assert list(st.d['watch']) == ['01-111HAH'] and st.d['offset'] == 7
 assert bot.find_plates('отдам за 500 сом') == [] and bot.find_plates('500сом, торг') == []
 assert bot.find_plates('500 СОМ') == [('01', '500COM')] == bot.find_plates('500 COM')
 
+# именные номера: картинка с текстом, /name без текста ждёт следующее сообщение, просто латинское слово — тоже именной
+assert bot.name_text('vip  01') == 'VIP 01' and bot.name_text('lexus') == 'LEXUS' and bot.name_text('ВОСС') == 'BOCC'
+assert [bot.name_text(x) for x in ('1ABC', 'A1', 'ЛЕКСУС', 'LEX-US', 'ABCDEFGHIJK')] == [None] * 5
+texts()
+msg('/name lexus')
+assert last['sendPhoto']['caption'].startswith('<b>Именной номер 01 KG LEXUS</b>'), last['sendPhoto']
+msg('/name 02 VIP 01')
+assert 'Именной номер 02 KG VIP 01' in texts()[-1]
+msg('/name')
+assert 'Напиши, какой именной номер' in texts()[-1]
+msg('nuzhdov')
+assert 'Именной номер 01 KG NUZHDOV' in texts()[-1] and not bot.NAME_WAIT
+msg('/name 1ABC')
+assert 'Так именной номер не напишешь' in texts()[-1]
+msg('AMG')                                            # три буквы — по-прежнему серия, не именной
+assert not any('Именной номер' in t for t in texts())
+msg('привет')
+assert 'Не вижу номера' in texts()[-1]
+if bot.render.name_png('01', 'NUZHDOV'):
+    assert bot.render.plate('01', '', 520, name='ABCDEFGHIJ').size == (520, 112)
+
 # перестановки букв: кнопка под серией, один список на все серии из тех же букв
 assert series.perms('VVY') == ['VVY', 'VYV', 'YVV'] and len(series.perms('BQR')) == 6 and series.perms('AAA') == ['AAA']
 assert [b['callback_data'] for b in bot.list_kb('01', 'EEF', 0, 1)[-1]] == ['s|01|EEF*']
@@ -511,7 +532,12 @@ except RuntimeError as e:
     assert 'без формы' in str(e), e
 srs._request = real_request
 srs.health(True)
-bot.housekeeping()
+bot.urllib.request.urlopen = lambda *a, **k: type('R', (), {'read': staticmethod(lambda: b'<html>502</html>')})()
+bot.housekeeping()                                    # шрифт номера не скачался — рисуем запасным, ничего не падает
+assert not any('EuroPlate' in f for f in bot.render.PLATE_FONTS)
+if bot.render.png({'title': '', 'region': '04', 'sym': '888WWW', 'place': '', 'url': '', 'tone': 'hint', 'head': 'x',
+                   'sub': [], 'rows': [], 'tl': [], 'hot': [], 'warn': None}, NOW[0]):
+    assert bot.render.plate('04', '888WWW', 520).size == (520, 112)
 
 # ---------- клиент портала: списки одной сессией (поддельный портал, сеть не нужна) ----------
 

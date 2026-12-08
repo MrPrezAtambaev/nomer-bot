@@ -89,8 +89,10 @@ def widget(c, now):
 # ---------- PNG ----------
 
 _FONTS = {}
-PLATE_FONTS = ['/System/Library/Fonts/Supplemental/DIN Alternate Bold.ttf',
-               '/System/Library/Fonts/Supplemental/Arial Bold.ttf',
+# Шрифт номера — «Euro Plate», им рисует портал. Файла в репозитории нет (© Andy Hoppe, All Rights Reserved): бот
+# при запуске кладёт его в data/ с самого портала (bot.plate_font) и ставит путь первым в этот список.
+PLATE_FONTS = ['/System/Library/Fonts/Supplemental/DIN Condensed Bold.ttf',
+               '/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf',
                '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf']
 BOLD_FONTS = ['/System/Library/Fonts/Supplemental/Arial Bold.ttf',
               '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf']
@@ -110,6 +112,110 @@ def _font(paths, size):
                 break
         _FONTS[key] = f or ImageFont.load_default(size)
     return _FONTS[key]
+
+
+INK = '#363636'      # цвет знака на портале
+
+
+def _flag(im, x, y, h):
+    """Флаг Кыргызстана высотой h в точке (x, y) — по flag.svg портала (250×150): солнце с 40 лучами и тундук."""
+    from PIL import Image, ImageChops, ImageDraw
+    k = 8                                          # рисуем крупно и уменьшаем — так края сглажены
+    s = h * k / 150.0
+    W, H = round(250 * s), round(150 * s)
+    f = Image.new('RGB', (W, H), '#e8112d')
+    d = ImageDraw.Draw(f)
+    cx, cy = W / 2, H / 2
+    import math
+    for i in range(40):                            # лучи: от радиуса 27 до 45 в единицах svg
+        a = math.radians(i * 9)
+        pt = lambda r, da: (cx + r * s * math.sin(a + da), cy - r * s * math.cos(a + da))
+        d.polygon([pt(26, -0.075), pt(45, 0), pt(26, 0.075)], fill='#ffef00')
+    circ = lambda x0, y0, r: (cx + (x0 - r) * s, cy + (y0 - r) * s, cx + (x0 + r) * s, cy + (y0 + r) * s)
+    d.ellipse(circ(0, 0, 27), fill='#e8112d')
+    d.ellipse(circ(0, -1.5, 22.5), fill='#ffef00')
+    # тундук: три дуги с каждой стороны, внутри круга радиуса 25
+    band = Image.new('L', (W, H), 0)
+    b = ImageDraw.Draw(band)
+    for sx in (1, -1):
+        for x0, r0, r1 in ((14.7, 36.3, 37.8), (17.7, 33.9, 35.3)):
+            b.ellipse(circ(sx * x0, 18, r1), outline=255, width=max(1, round((r1 - r0) * s)))
+        b.ellipse(circ(sx * 20.7, 18, 33.05), outline=255, width=max(1, round(1.25 * s)))
+    disc = Image.new('L', (W, H), 0)
+    ImageDraw.Draw(disc).ellipse(circ(0, 0, 25), fill=255)
+    f.paste('#e8112d', (0, 0), ImageChops.multiply(band, disc))
+    f = f.resize((round(250 * h / 150), h), Image.LANCZOS)
+    im.paste(f, (round(x), round(y)))
+
+
+def plate(region, sym, width, name=None):
+    """Номерной знак как на портале (класс lp-one-line: 520×112 в CSS). -> картинка RGB шириной width.
+
+    name — именной номер (LEXUS, VIP 01): вместо цифр и букв одна строка размером букв, по центру правой части.
+    """
+    from PIL import Image, ImageDraw
+    k = width / 520.0 * 3                          # в три раза крупнее, потом уменьшаем — края сглажены
+    px = lambda v: round(v * k)
+    im = Image.new('RGB', (px(520), px(112)), '#ffffff')
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((0, 0, px(520) - 1, px(112) - 1), px(7), outline=INK, width=max(1, px(1)))
+    d.rounded_rectangle((px(3), px(3), px(517) - 1, px(109) - 1), px(6), outline=INK, width=px(2))
+    d.rectangle((px(145), px(5), px(147) - 1, px(107)), fill=INK)
+
+    def fit(text, size, room):                     # чужой шрифт шире — уменьшаем, чтобы влез
+        f = _font(PLATE_FONTS, px(size))
+        w = d.textlength(text, font=f)
+        return f if w <= px(room) else _font(PLATE_FONTS, max(8, int(px(size) * px(room) / w)))
+
+    def cap(f):                                    # высота заглавных у шрифта
+        return -f.getbbox('0', anchor='ls')[1]
+
+    # регион: цифры сверху, под ними флаг и KG
+    f = fit(region, 66, 86)
+    d.text((px(75), px(39) + cap(f) / 2), region, font=f, fill=INK, anchor='ms')
+    fk = fit('KG', 36, 40)
+    wk, wf, gap = d.textlength('KG', font=fk), px(26) * 250 / 150, px(7)
+    x = px(75) - (wf + gap + wk) / 2
+    d.text((x + wf + gap, px(98)), 'KG', font=fk, fill=INK, anchor='ls')
+    _flag(im, x, px(98) - cap(fk), round(cap(fk)))
+
+    if name:
+        f = _font(PLATE_FONTS, px(86))
+        w, room = d.textlength(name, font=f), px(368 - 24)
+        if w > room:
+            f = _font(PLATE_FONTS, int(px(86) * room / w))
+            w = d.textlength(name, font=f)
+        d.text((px(331) - w / 2, px(56) + cap(f) / 2), name, font=f, fill=INK, anchor='ls')
+        return im.resize((round(width), round(width * 112 / 520)), Image.LANCZOS)
+
+    # цифры крупно, буквы мельче, на одной линии; вместе — по центру правой части
+    fd, fl = _font(PLATE_FONTS, px(104)), _font(PLATE_FONTS, px(86))
+    wd, wl = d.textlength(sym[:3], font=fd), d.textlength(sym[3:], font=fl)
+    room = px(368 - 24)
+    if wd + px(10) + wl > room:
+        z = room / (wd + px(10) + wl)
+        fd, fl = _font(PLATE_FONTS, int(px(104) * z)), _font(PLATE_FONTS, int(px(86) * z))
+        wd, wl = d.textlength(sym[:3], font=fd), d.textlength(sym[3:], font=fl)
+    x = px(331) - (wd + px(10) + wl) / 2
+    base = px(56) + cap(fd) / 2
+    d.text((x, base), sym[:3], font=fd, fill=INK, anchor='ls')
+    d.text((x + wd + px(10), base), sym[3:], font=fl, fill=INK, anchor='ls')
+    return im.resize((round(width), round(width * 112 / 520)), Image.LANCZOS)
+
+
+def name_png(region, name):
+    """Именной номер отдельной картинкой: знак на белом поле. -> bytes PNG или None без Pillow."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    W, P = 900, 40
+    pl = plate(region, '', W - 2 * P, name=name)
+    im = Image.new('RGB', (W, pl.size[1] + 2 * P), '#ffffff')
+    im.paste(pl, (P, P))
+    buf = io.BytesIO()
+    im.save(buf, 'PNG', optimize=True)
+    return buf.getvalue()
 
 
 def _wrap(draw, text, font, width):
@@ -141,20 +247,10 @@ def png(c, now):
     im = Image.new('RGB', (W, H), '#ffffff')
     d = ImageDraw.Draw(im)
 
-    # номерной знак
-    pw, ph = 700, 160
+    # номерной знак — как на портале
+    pw, ph = 760, round(760 * 112 / 520)
     x0, y0 = (W - pw) // 2, P
-    d.rounded_rectangle((x0, y0, x0 + pw, y0 + ph), 24, fill='#ffffff', outline='#111111', width=8)
-    rx = x0 + 128
-    d.line((rx, y0 + 4, rx, y0 + ph - 4), fill='#111111', width=6)
-    f_reg, f_kg, f_num = _font(PLATE_FONTS, 62), _font(PLATE_FONTS, 30), _font(PLATE_FONTS, 118)
-    d.text((x0 + 66, y0 + 54), c['region'], font=f_reg, fill='#111111', anchor='mm')
-    fx, fy = x0 + 24, y0 + 100
-    d.rounded_rectangle((fx, fy, fx + 44, fy + 30), 3, fill='#e8112d')
-    d.ellipse((fx + 14, fy + 7, fx + 30, fy + 23), fill='#ffd200')
-    d.text((fx + 52, fy + 15), 'KG', font=f_kg, fill='#111111', anchor='lm')
-    d.text(((rx + x0 + pw) // 2, y0 + ph // 2 + 4), '%s  %s' % (c['sym'][:3], c['sym'][3:]),
-           font=f_num, fill='#111111', anchor='mm')
+    im.paste(plate(c['region'], c['sym'], pw), (x0, y0))
 
     y = y0 + ph + 36
     d.text((P, y), c['head'], font=fh, fill=COL[c['tone']] if c['tone'] != 'hint' else COL['text'])
