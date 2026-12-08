@@ -348,46 +348,44 @@ assert list(st.d['watch']) == ['01-111HAH'] and st.d['offset'] == 7
 assert bot.find_plates('отдам за 500 сом') == [] and bot.find_plates('500сом, торг') == []
 assert bot.find_plates('500 СОМ') == [('01', '500COM')] == bot.find_plates('500 COM')
 
-# именные номера: картинка с текстом, /name без текста ждёт следующее сообщение, просто латинское слово — тоже именной
+# именные номера: всё после /name — имя, регион — из настройки чата; против правил — рисуем и предупреждаем
 assert bot.name_text('vip  01') == 'VIP 01' and bot.name_text('lexus') == 'LEXUS' and bot.name_text('ВОСС') == 'BOCC'
-assert [bot.name_text(x) for x in ('1ABC', 'A1', 'ЛЕКСУС', 'LEX-US', 'NUZHDOVA', 'AB 12345 6')] == [None] * 6
-assert bot.name_text('nuzhdov') == 'NUZHDOV' and bot.name_text('AB 12 345') == 'AB 12 345' and bot.name_text('kg') == 'KG'
+assert bot.name_text('01 kg') == '01 KG' and bot.name_text('1ABC') == '1ABC'
+assert [bot.name_text(x) for x in ('ЛЕКСУС', 'LEX-US', 'ABCDEFGHIJK', '')] == [None] * 4
+assert bot.name_breaks('NUZHDOV') == [] == bot.name_breaks('AB 12 345') == bot.name_breaks('KG')
+assert len(bot.name_breaks('01 KG')) == 1 and 'больше 7' in bot.name_breaks('NUZHDOVA')[0]
 texts()
 msg('/name lexus')
-assert last['sendPhoto']['caption'].startswith('<b>Именной номер 01 KG LEXUS</b>'), last['sendPhoto']
-msg('/name 02 VIP 01')
-assert 'Именной номер 02 KG VIP 01' in texts()[-1]
+assert last['sendPhoto']['caption'].startswith('<b>Именной номер LEXUS</b> · регион 01'), last['sendPhoto']
+assert 'reply_markup' not in last['sendPhoto']                       # нет буквы O — нечего переключать
+msg('/name 01 kg')                                    # «01 KG» — тоже имя: рисуем и говорим, что так не дадут
+t = texts()[-1]
+assert 'Именной номер 01 KG</b> · регион 01' in t and 'такой не дадут' in t and 'две латинские буквы' in t, t
 msg('/name')
 assert 'Напиши, какой именной номер' in texts()[-1]
 msg('nuzhdov')
-assert 'Именной номер 01 KG NUZHDOV' in texts()[-1] and not bot.NAME_WAIT
-msg('/name lexus')
-assert 'reply_markup' not in last['sendPhoto']                       # нет буквы O — нечего переключать
+assert 'Именной номер NUZHDOV' in texts()[-1] and not bot.NAME_WAIT
 msg('/name boss')
 assert last['sendPhoto']['reply_markup']['inline_keyboard'][0][0]['callback_data'] == 'n|01|1|BOSS'
 cb('n|01|1|BOSS')                                     # O как ноль: та же картинка меняется в том же сообщении
 e = last['editMessageMedia']
 assert e['message_id'] == 5 and 'как ноль' in e['media']['caption'] and e['reply_markup']['inline_keyboard'][0][0]['callback_data'] == 'n|01|0|BOSS'
 cb('n|02|0|VIP OO')
-assert '02 KG VIP OO' in last['editMessageMedia']['media']['caption'] and 'как ноль' not in last['editMessageMedia']['media']['caption']
+assert 'VIP OO</b> · регион 02' in last['editMessageMedia']['media']['caption'] and 'как ноль' not in last['editMessageMedia']['media']['caption']
 texts()
-assert bot.split_name('01kgNARYN', '05') == ('01', 'NARYN') == bot.split_name('1 KG naryn', '05')
-assert bot.split_name('02 LEXUS', '01') == ('02', 'LEXUS') and bot.split_name('KG 0001', '03') == ('03', 'KG 0001')
-assert bot.split_name('01 KG 0001', '03') == ('01', 'KG 0001')            # после KG цифры — KG часть имени
-assert bot.split_name('1ABC', '03') == ('03', '1ABC')
-msg('01kgNARYN')
-assert 'Именной номер 01 KG NARYN' in texts()[-1]
-msg('/name 02 kg kochkor')
-assert 'Именной номер 02 KG KOCHKOR' in texts()[-1]
-msg('/name lexus')                                    # проданный — предупреждаем; в другом регионе тоже
+msg('/name lexus')                                    # проданный — предупреждаем
 assert 'Уже продан: 01 KG LEXUS' in texts()[-1]
-msg('/name 02 vip 01')
+msg('/name vip 01')
 assert 'Уже продан: 01 KG VIP01' in texts()[-1]
 msg('/name naryn')
 t = texts()[-1]
-assert 'Уже продан' not in t and '63-23-63' in t and len(last['sendPhoto']['caption']) < 1024, t
-msg('/name 1ABC')
-assert 'Так именной номер не напишешь' in texts()[-1]
+assert 'Уже продан' not in t and 'не дадут' not in t and '63-23-63' in t and len(last['sendPhoto']['caption']) < 1024, t
+msg('/name ЛЕКСУС')
+assert 'только латинские буквы' in texts()[-1]
+msg('NARYN')                                          # просто слово по правилам — тоже именной
+assert 'Именной номер NARYN' in texts()[-1]
+msg('01kgNARYN')                                      # без /name и против правил — не угадываем
+assert 'Не вижу номера' in texts()[-1]
 msg('AMG')                                            # три буквы — по-прежнему серия, не именной
 assert not any('Именной номер' in t for t in texts())
 msg('привет')

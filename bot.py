@@ -293,19 +293,10 @@ def norm(text):
     return (text or '').upper().translate(CYR)
 
 
-NAME = re.compile(r'[A-Z]{2}(?: ?[A-Z0-9])*')      # именной: латиница и цифры, в начале не меньше двух букв
-NAME_MAX = 7        # положение правительства 2014: от 2 до 7 символов; пробел не считаем (продавали VIP 01, DXB F3)
+NAME_CHARS = re.compile(r'[A-Z0-9]+(?: [A-Z0-9]+)*')     # что можно нарисовать: латиница, цифры, одиночные пробелы
+NAME_MAX = 7        # постановление Кабмина №760 (2025): от 2 до 7 символов; пробел не считаем (продавали VIP 01, DXB F3)
+NAME_DRAW = 10      # длиннее на знаке крупно не нарисовать
 NAME_WAIT = {}      # чат -> когда спросили текст именного номера (после /name без текста)
-
-
-NAME_REGION = re.compile(r'0?([1-9])(?:\s*KG\s*|\s+)([A-Z].*)')     # регион — через пробел или с KG: «1ABC» — не регион
-
-
-def split_name(text, region):
-    """«01 KG NARYN», «01kgNARYN», «02 LEXUS» -> ('01', 'NARYN'): впереди регион и KG, как в левой части знака.
-    Без региона впереди KG — часть имени: «KG 0001» -> (region, 'KG 0001')."""
-    mm = NAME_REGION.fullmatch(norm(text).strip())
-    return ('0' + mm.group(1), mm.group(2)) if mm else (region, text)
 
 
 # Проданные именные номера — разовое сообщение ГРС 26.08.2020 (vb.kg): 24 номера за 2016–2020. Это не реестр, новее нет:
@@ -320,9 +311,21 @@ CENTER = 'Госцентр регистрации ТС, Бишкек: (0312) 63-
 
 
 def name_text(raw):
-    """Текст именного номера из ввода (VIP 01, lexus). -> строка или None, если так нельзя."""
+    """Текст именного номера из ввода (VIP 01, lexus, 01 kg). -> строка или None, если такое не нарисовать.
+    Против правил (01 KG, 8 знаков) — рисуем, а что не так, говорит name_breaks."""
     t = ' '.join(norm(raw).split())
-    return t if NAME.fullmatch(t) and len(t.replace(' ', '')) <= NAME_MAX else None
+    return t if NAME_CHARS.fullmatch(t) and len(t.replace(' ', '')) <= NAME_DRAW else None
+
+
+def name_breaks(name):
+    """Что в имени против правил (приложение 9 к постановлению №760). -> список, пустой — всё по правилам."""
+    out = []
+    if not re.match(r'[A-Z]{2}', name):
+        out.append('в начале должны быть две латинские буквы')
+    n = len(name.replace(' ', ''))
+    if n > NAME_MAX:
+        out.append('больше %d символов (здесь %d)' % (NAME_MAX, n))
+    return out
 
 
 def find_plates(text, region=DEFAULT_REGION):
@@ -436,9 +439,9 @@ def send_card(cid, region, sym, extra=None, p=None):
     return p, c
 
 
-NAME_RULES = ('Латинские буквы и цифры, от 2 до %d знаков (пробел не считается), в начале не меньше двух букв: '
-              '<code>/name LEXUS</code>, '
-              '<code>/name VIP 01</code>, другой регион — <code>/name 02 LEXUS</code>.' % NAME_MAX)
+NAME_RULES = ('Всё после /name — это имя: <code>/name LEXUS</code>, <code>/name VIP 01</code>. Регион — из настройки '
+              'чата, сменить: /region. По правилам — латинские буквы и цифры, от 2 до %d знаков (пробел не считается), '
+              'в начале не меньше двух букв.' % NAME_MAX)
 
 
 def send_name(cid, region, raw, o0=False, mid=None):
@@ -448,8 +451,11 @@ def send_name(cid, region, raw, o0=False, mid=None):
     """
     name = name_text(raw)
     if not name:
-        return say(cid, 'Так именной номер не напишешь. ' + NAME_RULES)
-    cap = '<b>Именной номер %s KG %s</b> — примерно так он будет выглядеть.' % (region, html.escape(name))
+        return say(cid, 'Нарисовать могу только латинские буквы, цифры и пробелы, до %d знаков. %s' % (NAME_DRAW, NAME_RULES))
+    cap = '<b>Именной номер %s</b> · регион %s — примерно так он будет выглядеть.' % (html.escape(name), region)
+    breaks = name_breaks(name)
+    if breaks:
+        cap += '\n\n⚠️ <b>По правилам такой не дадут:</b> %s.' % '; '.join(breaks)
     sold = SOLD_NAMES.get(name.replace(' ', ''))
     if sold:
         cap += ('\n\n⛔ <b>Уже продан: %s KG %s</b> (по сообщению ГРС от %s; проданные позже бот не знает). Такой не дадут.'
@@ -482,12 +488,12 @@ def send_name(cid, region, raw, o0=False, mid=None):
 
 
 def cmd_name(cid, region, arg):
-    """/name LEXUS, /name 02 VIP 01; /name без текста — следующим сообщением ждём текст."""
-    region, arg = split_name(arg, region)
+    """/name LEXUS — всё после команды и есть имя (и «01 KG» тоже); регион — из настройки чата (/region).
+    /name без текста — ждём текст следующим сообщением."""
     if arg.strip():
         return send_name(cid, region, arg)
     NAME_WAIT[cid] = time.time()
-    say(cid, 'Напиши, какой именной номер показать. ' + NAME_RULES)
+    say(cid, 'Напиши, какой именной номер показать — регион %s и KG уже стоят слева на знаке. %s' % (region, NAME_RULES))
 
 
 # ---------- слежение за номером ----------
@@ -1294,7 +1300,7 @@ def on_message(m):
     cmd, _, arg = text.partition(' ')
     cmd = cmd.split('@')[0].lower()
     if NAME_WAIT.pop(cid, 0) > time.time() - 600 and not cmd.startswith('/'):
-        return send_name(cid, *split_name(text, region))
+        return send_name(cid, region, text)
     if cmd == '/stats' and cid == ADMIN:
         return cmd_stats(cid)
     if cmd.startswith('/') and cmd not in ('/start', '/help', '/list', '/sub', '/mode', '/region', '/blat', '/soon', '/name'):
@@ -1342,9 +1348,9 @@ def on_message(m):
     mm = SERIES_IN.fullmatch(norm(text).strip()) or DIGITS_IN.fullmatch(norm(text).strip())
     if mm:
         return send_list(cid, (mm.group(1) or region).zfill(2), mm.group(2))
-    nreg, nm = split_name(text, region)
-    if text.isascii() and len(nm.replace(' ', '')) >= 4 and name_text(nm):
-        return send_name(cid, nreg, nm)            # LEXUS, VIP 01, 01 KG NARYN — похоже на именной: покажем его
+    name = name_text(text) if text.isascii() and len(text.replace(' ', '')) >= 4 else None
+    if name and not name_breaks(name):
+        return send_name(cid, region, text)        # LEXUS, VIP 01 — похоже на именной: покажем его
     say(cid, 'Не вижу номера. Пришли номер — <code>888 KYH</code>, три буквы серии — <code>EEF</code> — '
              'или три цифры — <code>777</code>. Именной — <code>/name LEXUS</code>. /help')
 
