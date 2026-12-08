@@ -303,11 +303,23 @@ def fetch_plate(region, sym, timeout=20, tries=3):
 
 
 ROWS = {'plates': 64, 'auctions': 10}       # размер страницы задан порталом: другой даёт IllegalArgumentException
-REGION_FIELD = {'plates': 'j_idt75', 'auctions': 'j_idt58'}
+# Поля формы списка ищем по подписям, а не по зашитым j_idtNN: 08.12.2026 портал перевыпустили, и у списка свободных они
+# сдвинулись (форма j_idt48 -> j_idt49, статус j_idt53 -> j_idt55, регион j_idt75 -> j_idt77) — маски и серии легли.
+FIELDS = {'Макамы': 'status', 'Аймагы': 'region', 'Арзандатылган': 'disc', 'Өндүрүлгөн': 'made'}
 AUC_PLANNED, AUC_FAILED = 1, 9              # статусы в списке торгов: назначены, не состоялись
 AUC_MAX_PAGES = 240                         # потолок одной выкачки списка торгов — минута работы при 4 запросах/с
 AUC_WINDOW_PAGES = 200                      # потолок чтения окна по датам (весь Бишкек за неделю — около 100 страниц)
 FREE_MAX_PAGES = 160                        # потолок выкачки всех свободных региона (самый большой, 04, — 92 страницы)
+
+
+def _form_ids(page):
+    """Идентификаторы формы списка: сама форма (та, где поле digits) и поля по подписям. -> dict или None."""
+    m = re.search(r'<form id="([^"]+)"(?:(?!</form>).)*?name="digits"', page, re.S)
+    out = {'form': m.group(1)} if m else {}
+    for label, fid in re.findall(r'<label[^>]*>\s*([^<]+?)\s*</label>\s*(?:<br\s*/?>)?\s*<div id="([^"]+)"', page):
+        if label in FIELDS:
+            out[FIELDS[label]] = fid
+    return out if {'form', 'status', 'region'} <= set(out) else None
 
 
 class _List:
@@ -323,8 +335,8 @@ class _List:
         self.jar = {}
         page = _request(self.path, jar=self.jar)
         vs = re.search(r'name="javax.faces.ViewState"[^>]*value="([^"]+)"', page)
-        self.rf = REGION_FIELD[kind]
-        sel = re.search(r'<select id="%s_input".*?</select>' % self.rf, page, re.S)
+        self.ids = _form_ids(page) if vs else None
+        sel = re.search(r'<select id="%s_input".*?</select>' % self.ids['region'], page, re.S) if self.ids else None
         self.uuids = re.findall(r'<option value="([0-9a-f-]{36})"', sel.group(0)) if sel else []   # «все», затем 01…09
         if not vs or len(self.uuids) != 10:
             health(False, 'страница списка без формы')
@@ -335,12 +347,12 @@ class _List:
 
     def set(self, region, status, digits='', series=''):
         """Выставить фильтры — один запрос на всю форму. После него total и первая страница (page(0))."""
-        self.form = {'j_idt48': 'j_idt48', 'j_idt53_input': status, self.rf + '_input': self.uuids[int(region)],
+        f = self.ids
+        self.form = {f['form']: f['form'], f['status'] + '_input': status, f['region'] + '_input': self.uuids[int(region)],
                      'digits': digits, 'series': series}
-        if self.kind == 'plates':
-            self.form.update({'j_idt61_input': '', 'j_idt68_input': ''})
-        r = self.ajax({'javax.faces.source': 'digits', 'javax.faces.partial.execute': 'j_idt48',
-                       'javax.faces.partial.render': 'table j_idt48', 'javax.faces.behavior.event': 'valueChange',
+        self.form.update({f[k] + '_input': '' for k in ('disc', 'made') if k in f})     # «уценён», «изготовлен» — все
+        r = self.ajax({'javax.faces.source': 'digits', 'javax.faces.partial.execute': f['form'],
+                       'javax.faces.partial.render': 'table ' + f['form'], 'javax.faces.behavior.event': 'valueChange',
                        'javax.faces.partial.event': 'change'})
         m = re.search(r'rowCount:(\d+)', r)
         if not m:

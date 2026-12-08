@@ -50,6 +50,15 @@ def link(p):
     return srs.plate_url(p['region'], p['sym'])
 
 
+def half_at(p):
+    """Когда цена свободного номера, вышедшего из аукциона, упадёт до 50% стартовой: последние торги + HALF_DAYS.
+    None — номер не за 80% или торгов не было."""
+    if not (p['price2'] and p['price']) or round(p['price2'] / p['price'], 2) != DISCOUNT:
+        return None
+    failed = [srs.ts(a['at']) for a in p['auctions'] if a['st'] == 'failed']
+    return max(failed) + dt.timedelta(days=HALF_DAYS) if failed else None
+
+
 def build(p, now):
     """p — разобранная страница номера (ok=True). -> карточка для подписи, виджета и картинки."""
     c = {'title': title(p), 'region': p['region'], 'sym': p['sym'], 'place': srs.REGIONS.get(p['region'], ''),
@@ -146,10 +155,9 @@ def build(p, now):
         c['head'] = 'Свободен, без аукциона · %s сом' % money(cur)
         if p['price2'] and p['price']:
             c['sub'].append('Было %s сом, скидка %d%%.' % (money(p['price']), round(100 - 100 * p['price2'] / p['price'])))
-            if failed and round(p['price2'] / p['price'], 2) == DISCOUNT:
-                half = failed[-1] + dt.timedelta(days=HALF_DAYS)
-                if half > now:
-                    c['sub'].append('Скидка 50%% (%s сом) ожидается ≈ %s.' % (money(round(p['price'] * 0.5)), dm(half, now)))
+            half = half_at(p)
+            if half and half > now:
+                c['sub'].append('Скидка 50%% (%s сом) ожидается ≈ %s.' % (money(round(p['price'] * 0.5)), dm(half, now)))
         c['sub'].append('Бронь — в личном кабинете портала, оплата в течение 24 часов.')
         unpaid = [b for b in p['bookings'] if not b['paid']]
         if unpaid:

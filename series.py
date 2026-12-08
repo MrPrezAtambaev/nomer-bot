@@ -13,20 +13,31 @@ import srs
 # Цифры, которые продаются через аукцион (прайс-лист портала). Бот сам перечитывает прайс раз в неделю.
 AUCTION_DIGITS = ('001 777 888 999 111 222 333 444 555 666 007 100 200 300 400 500 600 700 800 900 '
                   '002 003 004 005 006 008 009 010 020 030 040 050 060 070 080 090 460 470 570').split()
+# Стартовые цены аукционных цифр — три колонки прайс-листа (СӨА, СӨА + БТӨА, СӨА + АТӨА; 08.12.2026). У каждого номера
+# своя из трёх. Без аукциона номер продаётся за 80% своей, через ~185 дней после последних торгов — за 50%.
+AUCTION_START = {d: list(p) for ds, p in [
+    ('001 777 888 999', (50000, 80000, 62000)), ('111 222 333 444 555 666', (30000, 60000, 42000)),
+    ('007 100 200 300 400 500 600 700 800 900', (20000, 50000, 32000)),
+    ('002 003 004 005 006 008 009 010 020 030 040 050 060 070 080 090 460 470 570', (10000, 40000, 22000))]
+    for d in ds.split()}
 RECENT = 8      # за сколько дней смотрим несостоявшиеся торги: дольше номер между торгами не ждёт
 NEAR = 14       # в списке по цифрам торги на ближайшие столько дней идут по дням, дальние — пачкой за месяц
 PER_ROW = 30    # номеров в строке: в сообщении Telegram нажимаются только первые 100 команд
 
 
-def fetch_auction_digits():
-    """Аукционные цифры из прайс-листа портала (первая таблица). -> список или None."""
+def fetch_price_table():
+    """Первая таблица прайс-листа портала: аукционные цифры и их стартовые цены. -> {цифры: [цены]} или None."""
     page = srs._get('/prices.xhtml')
     tabs = re.findall(r'<table.*?</table>', page, re.S)
     if not tabs:
         return None
-    cells = [html.unescape(re.sub(r'<[^>]+>', ' ', c)).strip() for c in re.findall(r'<td.*?</td>', tabs[0], re.S)]
-    digs = [d for c in cells if re.fullmatch(r'(\d{3}[,\s]*)+', c) for d in re.findall(r'\d{3}', c)]
-    return digs if 20 <= len(digs) <= 80 else None
+    out = {}
+    for tr in re.findall(r'<tr.*?</tr>', tabs[0], re.S):
+        cells = [html.unescape(re.sub(r'<[^>]+>', ' ', c)).strip() for c in re.findall(r'<td.*?</td>', tr, re.S)]
+        if cells and re.fullmatch(r'(\d{3}[,\s]*)+', cells[0]):
+            prices = [x for x in map(srs._num, cells[1:]) if x]
+            out.update({d: prices for d in re.findall(r'\d{3}', cells[0])})
+    return out if 20 <= len(out) <= 80 and all(out.values()) else None
 
 
 def _pages(region, syms, threads=4):

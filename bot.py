@@ -5,6 +5,7 @@
          python3 bot.py card CHAT 888KYH 111HAH   — разово прислать карточки в чат
 Токен — BOT_TOKEN в окружении или в файле .env рядом. Состояние — data/state.json.
 """
+import collections
 import ctypes
 import datetime as dt
 import html
@@ -26,6 +27,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 import base64    # noqa: E402
 import card      # noqa: E402
+import chance    # noqa: E402
 import nice      # noqa: E402
 import render    # noqa: E402
 import series    # noqa: E402
@@ -310,10 +312,31 @@ SOLD_AT = '26.08.2020'
 CENTER = 'Госцентр регистрации ТС, Бишкек: (0312) 63-23-63, ул. Валиханова, 2'
 
 
+# Кириллица -> латиница, как в паспорте: Нарын -> NARYN, Жаныл -> ZHANYL. У части букв есть второе написание — его бот
+# предлагает кнопкой (Ж — ZH или J, Х — KH или H).
+TRANSLIT = dict(zip('АБВГДЕЁЖЗИЙКЛМНҢОӨПРСТУҮФХЦЧШЩЪЫЬЭЮЯ', [
+    'A', 'B', 'V', 'G', 'D', 'E', 'YO', 'ZH', 'Z', 'I', 'Y', 'K', 'L', 'M', 'N', 'NG', 'O', 'O', 'P', 'R', 'S', 'T', 'U',
+    'U', 'F', 'KH', 'TS', 'CH', 'SH', 'SCH', '', 'Y', '', 'E', 'YU', 'YA']))
+TRANSLIT_ALT = {'Ж': 'J', 'Х': 'H', 'Ц': 'C', 'Й': 'I', 'Ю': 'IU', 'Я': 'IA', 'Ң': 'N', 'Ё': 'E', 'Щ': 'SHCH'}
+CYR_ANY, LAT_ANY = re.compile('[А-ЯЁҢӨҮ]'), re.compile('[A-Z]')
+
+
+def translit(raw, alt=()):
+    """Имя кириллицей -> латиницей. alt — буквы, которые писать вторым способом. Латиница с парой кириллических букв
+    (LEXUС) — опечатка раскладки: такие буквы меняем на похожие по виду, как в номерах."""
+    t = (raw or '').upper()
+    if not CYR_ANY.search(t):
+        return t
+    if LAT_ANY.search(t):
+        return norm(t)
+    t = re.sub('Ң(?=[ГК])', 'Н', t)        # Чыңгыз -> CHYNGYZ: перед Г и К пишут просто N
+    return ''.join((TRANSLIT_ALT[ch] if ch in alt else TRANSLIT[ch]) if ch in TRANSLIT else ch for ch in t)
+
+
 def name_text(raw):
-    """Текст именного номера из ввода (VIP 01, lexus, 01 kg). -> строка или None, если такое не нарисовать.
+    """Текст именного номера из ввода (VIP 01, lexus, 01 kg, Нарын). -> строка или None, если такое не нарисовать.
     Против правил (01 KG, 8 знаков) — рисуем, а что не так, говорит name_breaks."""
-    t = ' '.join(norm(raw).split())
+    t = ' '.join(translit(raw).split())
     return t if NAME_CHARS.fullmatch(t) and len(t.replace(' ', '')) <= NAME_DRAW else None
 
 
@@ -326,6 +349,30 @@ def name_breaks(name):
     if n > NAME_MAX:
         out.append('больше %d символов (здесь %d)' % (NAME_MAX, n))
     return out
+
+
+def name_variants(raw, name):
+    """Другие варианты имени — кнопками, только по правилам: второе написание кириллических букв (Ж — ZH или J); против
+    правил — как поправить (длинное сократить, цифры из начала перенести в конец); проданное — с цифрами в конце."""
+    out = []
+    t = (raw or '').upper()
+    if CYR_ANY.search(t) and not LAT_ANY.search(t):
+        amb = [ch for ch in TRANSLIT_ALT if ch in t]
+        out += [translit(raw, (ch,)) for ch in amb] + ([translit(raw, amb)] if len(amb) > 1 else [])
+    base = name.replace(' ', '')
+    if len(base) > NAME_MAX:
+        out += [base[:NAME_MAX], base[0] + re.sub('[AEIOUY]', '', base[1:])]
+    m = re.fullmatch(r'([0-9 ]+)([A-Z].*)', name)
+    if m:
+        out.append('%s %s' % (m.group(2).strip(), m.group(1).strip()))
+    if base in SOLD_NAMES:
+        out += [base + d for d in ('7', '77', '777')]
+    res = []
+    for v in out:
+        v = name_text(v)
+        if v and v != name and v not in res and not name_breaks(v):
+            res.append(v)
+    return res[:4]
 
 
 def find_plates(text, region=DEFAULT_REGION):
@@ -372,6 +419,7 @@ def keyboard(c, cid):
     if c['auction_id']:
         row.append({'text': '🔨 Торги', 'url': '%s/auction.xhtml?id=%d' % (srs.BASE, c['auction_id'])})
     rows.append(row)
+    rows.append([{'text': '🗺 Во всех регионах', 'callback_data': 'a|%s|%s' % (region, sym)}])
     return rows
 
 
@@ -404,17 +452,65 @@ def plate_font():
 WIDGET_OFF = [0.0]      # до какого времени не пробовать виджеты: Telegram пока пускает к ним не всех ботов
 
 
+PAGES = collections.OrderedDict()   # (регион, номер) -> (когда по Бишкеку, страница): последние удачные — на случай сбоя
+PAGES_MAX = 300
+PAGES_LOCK = threading.Lock()
+
+
+def remember(p):
+    """Запомнить удачно прочитанную страницу номера: портал ляжет — покажем карточку из неё."""
+    with PAGES_LOCK:
+        k = (p['region'], p['sym'])
+        PAGES[k] = (now(), p)
+        PAGES.move_to_end(k)
+        while len(PAGES) > PAGES_MAX:
+            PAGES.popitem(last=False)
+
+
+def remembered(region, sym):
+    """Последняя удачная страница номера: из памяти, а после перезапуска — у номеров под слежением. -> (когда, p)."""
+    with PAGES_LOCK:
+        if (region, sym) in PAGES:
+            return PAGES[(region, sym)]
+    with S.lock:
+        e = S.d['watch'].get(wkey(region, sym))
+        return (dt.datetime.fromisoformat(e['page_at']), e['page']) if e and e.get('page') else None
+
+
+def stale_note(when):
+    """Подпись к карточке из памяти: портал не ответил, данные на такое-то время."""
+    at = when.strftime('%H:%M' if when.date() == now().date() else '%d.%m %H:%M')
+    since = down_since()
+    return ('⚠️ Портал nomer.srs.kg не отвечает с %s — показываю, что было на %s. Обновлю, когда оживёт: нажми «🔄 Обновить».'
+            % (since, at) if since else '⚠️ Портал не ответил — показываю, что было на %s. Обнови через минуту.' % at)
+
+
 def send_card(cid, region, sym, extra=None, p=None):
-    """Прислать карточку номера. -> (страница номера, карточка) или (None, None)."""
+    """Прислать карточку номера. -> (страница номера, карточка) или (None, None). Портал не ответил — карточка из
+    последней удачной страницы с пометкой, когда она прочитана; тогда тоже (None, None): по старой странице слежение
+    не обновляем."""
+    stale = None
     try:
         p = p or srs.fetch_plate(region, sym)
     except Exception as e:
-        say(cid, fail_text())
         log('fetch', region, sym, e)
-        return None, None
+        old = remembered(region, sym)
+        if not old:
+            say(cid, fail_text())
+            return None, None
+        stale, p = old
+        extra = stale_note(stale) + ('\n\n' + extra if extra else '')
     if not p['ok']:
         say(cid, '<b>%s KG %s %s</b>\n%s' % (region, sym[:3], sym[3:], html.escape(p['msg'])))
         return None, None
+    if not stale:
+        remember(p)
+    p, c = _send_card(cid, p, extra)
+    return (None, None) if stale else (p, c)
+
+
+def _send_card(cid, p, extra):
+    sym = p['sym']
     t = now()
     c = card.build(p, t)
     cap = card.caption(c, extra)
@@ -439,8 +535,8 @@ def send_card(cid, region, sym, extra=None, p=None):
     return p, c
 
 
-NAME_RULES = ('Всё после /name — это имя: <code>/name LEXUS</code>, <code>/name VIP 01</code>. Регион — из настройки '
-              'чата, сменить: /region. По правилам — латинские буквы и цифры, от 2 до %d знаков (пробел не считается), '
+NAME_RULES = ('Всё после /name — это имя: <code>/name LEXUS</code>, <code>/name VIP 01</code>, кириллицей — '
+              '<code>/name Нарын</code>. Регион — из настройки чата, сменить: /region. По правилам — латинские буквы и цифры, от 2 до %d знаков (пробел не считается), '
               'в начале не меньше двух букв.' % NAME_MAX)
 
 
@@ -451,8 +547,9 @@ def send_name(cid, region, raw, o0=False, mid=None):
     """
     name = name_text(raw)
     if not name:
-        return say(cid, 'Нарисовать могу только латинские буквы, цифры и пробелы, до %d знаков. %s' % (NAME_DRAW, NAME_RULES))
-    cap = '<b>Именной номер %s</b> · регион %s — примерно так он будет выглядеть.' % (html.escape(name), region)
+        return say(cid, 'Нарисовать могу только буквы, цифры и пробелы, до %d знаков. %s' % (NAME_DRAW, NAME_RULES))
+    src = ' (из «%s»)' % html.escape(' '.join(raw.split())) if CYR_ANY.search(raw.upper()) else ''
+    cap = '<b>Именной номер %s</b>%s · регион %s — примерно так он будет выглядеть.' % (html.escape(name), src, region)
     breaks = name_breaks(name)
     if breaks:
         cap += '\n\n⚠️ <b>По правилам такой не дадут:</b> %s.' % '; '.join(breaks)
@@ -464,12 +561,16 @@ def send_name(cid, region, raw, o0=False, mid=None):
             'не меньше двух букв. Откажут, если имя уже выдано или похоже на выданное, похоже на обычный госномер, содержит '
             'сокращение госоргана, мат или призыв к насилию. Цена — 100 000 сом.\n\n'
             'Свободно ли имя, онлайн не проверить: база выданных есть только в Центре. ' + CENTER + '.')
-    kb = None
+    rows = []
     if 'O' in name:
         o0 = bool(o0)
         cap += '\n\nБуква O нарисована как ноль, только без черты.' if o0 else ''
-        kb = {'inline_keyboard': [[{'text': '🔤 O обычная' if o0 else '0️⃣ O как ноль, без черты',
-                                    'callback_data': 'n|%s|%d|%s' % (region, not o0, name)}]]}
+        rows.append([{'text': '🔤 O обычная' if o0 else '0️⃣ O как ноль, без черты',
+                      'callback_data': 'n|%s|%d|%s' % (region, not o0, name)}])
+    var = [{'text': '🔁 %s%s' % (v, ' ⛔' if v.replace(' ', '') in SOLD_NAMES else ''), 'callback_data': 'v|%s|%s' % (region, v)}
+           for v in name_variants(raw, name)]
+    rows += [var[i:i + 2] for i in range(0, len(var), 2)]
+    kb = {'inline_keyboard': rows} if rows else None
     img = render.name_png(region, name, o0=o0)
     if img:
         photo = {'photo': ('%s.png' % name.replace(' ', '_'), img, 'image/png')}
@@ -499,6 +600,7 @@ def cmd_name(cid, region, arg):
 # ---------- слежение за номером ----------
 
 def refresh_entry(e, p, c):
+    e['page'], e['page_at'] = p, now().isoformat()      # портал ляжет — карточку покажем из неё
     e['snap'] = card.snapshot(p, c)
     e['hot'] = [x.isoformat() for x in c['hot']]
     e['title'] = c['title']
@@ -678,22 +780,38 @@ def check_mask(key):
             return
         e['busy'] = False
         seen = e.get('seen')
-        fresh = sorted(k for k in cur if k not in seen) if seen is not None else []
+        caps = dict(e.get('cap') or {})
         e['seen'] = cur
         e['next'] = time.time() + mask_delay(now())
         chats = list(e['chats'])
         S.touch()
-    if not fresh:
+    if seen is None:
         return
-    log('MASK', key, fresh)
-    lines = ['• %s — %s сом' % (card.pcmd(region, s), card.money(cur[s])) for s in fresh[:15]]
-    if len(fresh) > 15:
-        lines.append('… и ещё %d' % (len(fresh) - 15))
-    text = '🟢 <b>Свободны без аукциона</b> · маска %s\n%s' % (mask_title(region, digits, series), '\n'.join(lines))
-    kb = [[{'text': '%s %s' % (s[:3], s[3:]), 'callback_data': 'c|%s|%s' % (region, s)} for s in fresh[i:i + 3]]
-          for i in range(0, min(len(fresh), 6), 3)]
+    fresh = sorted(k for k in cur if k not in seen)
+    cheaper = sorted(k for k in cur if k in seen and 0 < cur[k] < (seen[k] or 0))      # уценка: 80% -> 50%
+    if fresh or cheaper:
+        log('MASK', key, fresh, cheaper)
     for cid in chats:
-        say(cid, text, kb)
+        cap = caps.get(str(cid))
+        if cap:     # с потолком цены: новые не дороже него и те, что подешевели до него
+            items = [k for k in fresh if cur[k] <= cap] + [k for k in cheaper if cur[k] <= cap < seen[k]]
+        else:
+            items = fresh
+        if items:
+            say(cid, *mask_message(region, digits, series, items, cur, seen, cap))
+
+
+def mask_message(region, digits, series, items, cur, seen, cap):
+    """Сообщение маски: новые свободные номера (и подешевевшие — у маски с потолком цены). -> (текст, кнопки)."""
+    lines = ['• %s — %s сом%s' % (card.pcmd(region, s), card.money(cur[s]),
+                                   ' (было %s)' % card.money(seen[s]) if s in seen else '') for s in items[:15]]
+    if len(items) > 15:
+        lines.append('… и ещё %d' % (len(items) - 15))
+    text = '🟢 <b>Свободны без аукциона</b> · маска %s%s\n%s' % (
+        mask_title(region, digits, series), ' до %s сом' % card.money(cap) if cap else '', '\n'.join(lines))
+    kb = [[{'text': '%s %s' % (s[:3], s[3:]), 'callback_data': 'c|%s|%s' % (region, s)} for s in items[i:i + 3]]
+          for i in range(0, min(len(items), 6), 3)]
+    return text, kb
 
 
 PRICES_EVERY = 7 * 86400      # прайс-лист (какие цифры аукционные) перечитываем раз в неделю
@@ -701,15 +819,18 @@ PRICES_EVERY = 7 * 86400      # прайс-лист (какие цифры ау�
 
 def refresh_prices(_key=None):
     try:
-        digs = series.fetch_auction_digits()
+        table = series.fetch_price_table()
     except Exception as e:
-        digs = None
+        table = None
         log('прайс-лист не прочитан:', e)
+    digs = list(table) if table else None
     with S.lock:
-        old = (S.d.get('prices') or {}).get('auction')
+        was = S.d.get('prices') or {}
+        old = was.get('auction')
         # не вышло — повторим через сутки, а пока живём на прежнем списке
         S.d['prices'] = {'at': time.time() if digs else time.time() - PRICES_EVERY + 86400,
-                         'auction': digs or old or series.AUCTION_DIGITS}
+                         'auction': digs or old or series.AUCTION_DIGITS,
+                         'start': table or was.get('start') or series.AUCTION_START}
         S.touch()
     if digs:
         log('прайс-лист: аукционных цифр %d%s' % (len(digs), '' if digs == (old or digs) else ' — список изменился'))
@@ -752,6 +873,9 @@ def housekeeping():
     for k, v in list(NICE.items()):
         if t - v[0] > 3600:
             NICE.pop(k, None)
+    for k, v in list(BRON_LIST.items()):
+        if t - v[0] > 3600:
+            BRON_LIST.pop(k, None)
     try:
         # Сам Python память ОС почти не отдаёт, а куски, освобождённые в разных потоках, оседают в разных «аренах»
         # glibc. 24.11–08.12.2026 бот вырос с 18 до 147 МБ. Здесь отдаём свободное обратно.
@@ -842,9 +966,13 @@ HELP = (
     'что выходит этой ночью, после 00:00 — что вышло и что уже забронировали.\n'
     '/blat — красивые номера, которые можно купить прямо сейчас: лучшие, недорогие, зеркальные, слова, имена, авто, '
     'а также красивые из тех, что скоро выйдут\n'
-    '/name LEXUS — как будет выглядеть именной номер\n'
+    '/half — какие номера скоро подешевеют вдвое (через ~185 дней после последних торгов)\n'
+    '/bron — брони, которые могут сгореть: забронированные номера и до какого часа их должны оплатить\n'
+    '/all 777KYH — тот же номер во всех регионах (кнопка есть и под карточкой)\n'
+    '/name LEXUS — как будет выглядеть именной номер, можно и кириллицей: <code>/name Нарын</code>\n'
     '/sub 777 — сообщать о любых свободных номерах без аукциона с цифрами 777. '
-    'Ещё так: <code>/sub HAH</code>, <code>/sub 02 001</code>, <code>/sub 777 HAH</code>\n'
+    'Ещё так: <code>/sub HAH</code>, <code>/sub 02 001</code>, <code>/sub 777 HAH</code>; с потолком цены — '
+    '<code>/sub 777 до 30000</code>: напишу и когда номер подешевеет до неё\n'
     '/list — за чем слежу, там же отписка\n'
     '/region — регион по умолчанию\n'
     '/mode — карточка виджетом или картинкой'
@@ -881,7 +1009,7 @@ def set_region(cid, region, mid=None):
 def cmd_list(cid):
     with S.lock:
         ws = [(k, e) for k, e in S.d['watch'].items() if cid in e['chats']]
-        ms = [k for k, e in S.d['masks'].items() if cid in e['chats']]
+        ms = {k: (e.get('cap') or {}).get(str(cid)) for k, e in S.d['masks'].items() if cid in e['chats']}
     if not ws and not ms:
         return say(cid, 'Пока ни за чем не слежу. Пришли номер и нажми «🔔 Следить» или подпишись на маску: /sub 777')
     t = now()
@@ -902,16 +1030,34 @@ def cmd_list(cid):
             r_, d_, s_ = k.split('|')
             full = (' — вся серия %s' % card.scmd(r_, s_) if s_ and not d_ else
                     ' — все номера %s' % card.scmd(r_, d_) if d_ and not s_ else '')
-            lines.append('• %s%s' % (mask_title(r_, d_, s_), full))
+            cap = ' · до %s сом' % card.money(ms[k]) if ms[k] else ''
+            lines.append('• %s%s%s' % (mask_title(r_, d_, s_), cap, full))
             kb.append([{'text': '✖ маска %s' % mask_title(*k.split('|')), 'callback_data': 'x|' + k}])
     say(cid, '\n'.join(lines).strip(), kb)
 
 
+# Потолок цены у маски: «/sub 777 до 30 000», «/sub 777 30000», «/sub 777 до 30к». Число через пробел («30 000») — только
+# после «до», иначе «/sub 02 001» стало бы ценой.
+CAP = re.compile(r'(?:^|\s)(?:(?:до|<=?|≤)\s*(\d{1,3}(?:[ \u00a0]\d{3})+|\d+\s*[кk]?)|(\d{4,8}|\d{1,4}\s*[кk]))'
+                 r'\s*(?:сом|с)?\.?\s*$', re.I)
+
+
+def split_cap(arg):
+    """-> (маска без цены, потолок цены или None)."""
+    m = CAP.search(arg or '')
+    if not m:
+        return arg, None
+    raw = re.sub(r'\s', '', (m.group(1) or m.group(2)).lower())
+    return arg[:m.start()].strip(), int(re.sub(r'\D', '', raw)) * (1000 if raw[-1] in 'кk' else 1)
+
+
 def cmd_sub(cid, arg):
+    arg, cap = split_cap(arg)
     m = parse_mask(arg, region_of(cid))
     if not m:
-        return say(cid, 'Маска — три цифры и/или три буквы, перед ними можно регион:\n'
-                        '<code>/sub 777</code> · <code>/sub HAH</code> · <code>/sub 02 001</code> · <code>/sub 777 HAH</code>')
+        return say(cid, 'Маска — три цифры и/или три буквы, перед ними можно регион, после — потолок цены:\n'
+                        '<code>/sub 777</code> · <code>/sub HAH</code> · <code>/sub 02 001</code> · <code>/sub 777 HAH</code> · '
+                        '<code>/sub 777 до 30000</code>')
     key = mkey(*m)
     with S.lock:
         if sum(1 for e in S.d['masks'].values() if cid in e['chats']) >= MAX_MASKS and key not in S.d['masks']:
@@ -926,18 +1072,31 @@ def cmd_sub(cid, arg):
         e = S.d['masks'].setdefault(key, {'chats': [], 'seen': None, 'next': 0})
         if cid not in e['chats']:
             e['chats'].append(cid)
+        caps = e.setdefault('cap', {})
+        if cap:
+            caps[str(cid)] = cap
+        else:
+            caps.pop(str(cid), None)
+        if not caps:
+            e.pop('cap')
         e['seen'] = cur
         e['next'] = time.time() + mask_delay(now())
         S.touch()
-    lines = ['🔔 Маска <b>%s</b>: напишу, когда появится свободный номер без аукциона. '
-             'Проверяю каждые 15 минут, а сразу после полуночи — каждые 40 секунд.' % mask_title(*m)]
+    if cap:
+        lines = ['🔔 Маска <b>%s до %s сом</b>: напишу, когда появится свободный номер без аукциона не дороже этой '
+                 'цены или когда номер подешевеет до неё. Проверяю каждые 15 минут, а сразу после полуночи — каждые 40 '
+                 'секунд.' % (mask_title(*m), card.money(cap))]
+        cur = {s: v for s, v in cur.items() if v <= cap}
+    else:
+        lines = ['🔔 Маска <b>%s</b>: напишу, когда появится свободный номер без аукциона. '
+                 'Проверяю каждые 15 минут, а сразу после полуночи — каждые 40 секунд.' % mask_title(*m)]
     if cur:
-        lines.append('\nСейчас свободны (%d):' % len(cur))
+        lines.append('\nСейчас свободны (%d%s):' % (len(cur), ', до %s сом' % card.money(cap) if cap else ''))
         lines += ['• %s — %s сом' % (card.pcmd(m[0], s), card.money(v)) for s, v in sorted(cur.items())[:12]]
         if len(cur) > 12:
             lines.append('… и ещё %d' % (len(cur) - 12))
     else:
-        lines.append('Сейчас свободных нет.')
+        lines.append('Сейчас свободных%s нет.' % (' по такой цене' if cap else ''))
     say(cid, '\n'.join(lines))
 
 
@@ -1054,6 +1213,20 @@ def send_nice(cid, region, cat='top', page=0, mid=None, fresh=False):
     """Красивые номера из свободной продажи: подборка cat. mid — сообщение, в котором листаем."""
     if cat == 'soon':
         return send_nice_soon(cid, region, page, mid)
+    got = nice_free(cid, region, mid, fresh)
+    if not got:
+        return
+    mid, at, free = got
+    if cat == 'half':
+        return send_half(cid, region, page, mid, at, free)
+    pages = nice.pages(region, cat, free, at)
+    page = max(0, min(page, len(pages) - 1))
+    show(cid, mid, pages[page], nice_kb(region, cat, page, len(pages)))
+
+
+def nice_free(cid, region, mid=None, fresh=False):
+    """Все свободные номера региона — из запаса или с портала (до 40 с, тогда пишем «читаю»).
+    -> (сообщение, время списка, {номер: цена}) или None — портал не ответил, человеку уже сказали."""
     ttl = 60 if fresh else NICE_TTL
     old = lambda: region not in NICE or time.time() - NICE[region][0] > ttl
     if old():
@@ -1071,11 +1244,168 @@ def send_nice(cid, region, cat='top', page=0, mid=None, fresh=False):
                     log('NICE', region, '%d номеров, %.1f с' % (len(free), time.time() - t0))
         except Exception as e:
             log('nice', region, e)
-            return show(cid, mid, fail_text())
+            show(cid, mid, fail_text())
+            return None
     _, at, free = NICE[region]
-    pages = nice.pages(region, cat, free, at)
+    return mid, at, free
+
+
+# ---------- уценка до 50% (/half) ----------
+
+HALF_FILE = os.path.join(DATA, 'half.json')
+HALF = {}           # регион -> {номер: {'price', 'start', 'half'}}: страницы номеров за 80% читаются один раз
+HALF_LOCK = threading.Lock()
+HALF_JOB = {}       # регион -> True, пока фоновый поток дочитывает страницы
+HALF_NOW = 40       # столько страниц читаем сразу, пока человек ждёт; остальные — в фоне, по одной в HALF_GAP секунд
+HALF_GAP = 3
+
+
+def half_save():
+    """Записать память уценки. Зовётся под HALF_LOCK."""
+    os.makedirs(DATA, exist_ok=True)
+    with open(HALF_FILE + '.tmp', 'w', encoding='utf-8') as f:
+        json.dump(HALF, f, ensure_ascii=False)
+    os.replace(HALF_FILE + '.tmp', HALF_FILE)
+
+
+def half_bg(region, syms, cand):
+    """Дочитать страницы кандидатов в фоне — медленно, чтобы не нагружать портал. Портал лёг — бросаем."""
+    try:
+        for i, sym in enumerate(syms):
+            if quiet():
+                break
+            try:
+                p = srs.fetch_plate(region, sym, timeout=15, tries=2)
+            except Exception:
+                p = None
+            if p and p['ok']:
+                with HALF_LOCK:
+                    HALF.setdefault(region, {})[sym] = chance.half_note(p, cand[sym])
+                    if i % 50 == 49:
+                        half_save()
+            time.sleep(HALF_GAP)
+        with HALF_LOCK:
+            half_save()
+        log('HALF фон', region, len(syms))
+    finally:
+        HALF_JOB.pop(region, None)
+
+
+def send_half(cid, region, page, mid, at, free):
+    """Подборка «Скоро −50%»: номера за 80% стартовой и когда они подешевеют вдвое. Даты — со страниц номеров: новые
+    читаем сразу (до HALF_NOW), остальные — в фоне."""
+    starts = (S.d.get('prices') or {}).get('start') or series.AUCTION_START
+    cand = chance.half_candidates(free, starts)
+    with HALF_LOCK:
+        if not HALF and os.path.exists(HALF_FILE):
+            try:
+                with open(HALF_FILE, encoding='utf-8') as f:
+                    HALF.update(json.load(f))
+            except (OSError, ValueError):
+                pass
+        cache = HALF.setdefault(region, {})
+        for sym, e in cache.items():    # подешевел на самом деле — в лог, когда ждали: по этим строкам сверим правило
+            if sym not in cand and e.get('start') and free.get(sym) == round(e['start'] * 0.5):
+                log('HALF уценка', region, sym, 'ждали', (e.get('half') or '?')[:10])
+        need = chance.half_need(cand, cache)
+    first, rest = need[:HALF_NOW], need[HALF_NOW:]
+    if first:
+        t0 = time.time()
+        wait = '📉 Читаю страницы %d номеров со скидкой, это до минуты…' % len(first)
+        if mid:
+            show(cid, mid, wait)
+        else:
+            mid = (say(cid, wait).get('result') or {}).get('message_id')
+        pages = series._pages(region, first, 2)
+        with HALF_LOCK:
+            for sym, p in zip(first, pages):
+                if p and p.get('ok'):
+                    cache[sym] = chance.half_note(p, cand[sym])
+            half_save()
+        log('HALF', region, 'кандидатов %d, прочитано %d, в фон %d, %.1f с' % (len(cand), len(first), len(rest), time.time() - t0))
+    if rest and not HALF_JOB.get(region):
+        HALF_JOB[region] = True
+        threading.Thread(target=half_bg, args=(region, rest, cand), daemon=True).start()
+    with HALF_LOCK:
+        items = chance.half_items(cache, now())
+        left = sum(1 for s in cand if s not in cache)
+    pages = chance.half_pages(region, items, free, at, left)
     page = max(0, min(page, len(pages) - 1))
-    show(cid, mid, pages[page], nice_kb(region, cat, page, len(pages)))
+    show(cid, mid, pages[page], nice_kb(region, 'half', page, len(pages)))
+
+
+# ---------- брони, которые могут сгореть (/bron) ----------
+
+BRON = {}           # регион -> {номер: срок оплаты со страницы}: страницы читаем только новым броням
+BRON_LIST = {}      # регион -> (когда собран, время для подписи, страницы текста) — для листания
+BRON_TTL = 120
+BRON_LOCK = threading.Lock()
+BRON_WORDS = {'брони', 'бронь'}
+
+
+def cmd_bron(cid, region, page=0, mid=None, fresh=False):
+    """/bron — неоплаченные брони региона по сроку оплаты. mid — сообщение, в котором листаем."""
+    old = lambda: region not in BRON_LIST or time.time() - BRON_LIST[region][0] > (10 if fresh else BRON_TTL)
+    if old():
+        if region not in BRON:
+            wait = '⏳ Брони: читаю сроки оплаты, первый раз это до минуты…'
+            if mid:
+                show(cid, mid, wait)
+            else:
+                mid = (say(cid, wait).get('result') or {}).get('message_id')
+        try:
+            with BRON_LOCK:
+                if old():
+                    t0 = time.time()
+                    rows, n = chance.bookings(region, BRON.setdefault(region, {}), now())
+                    at = now()
+                    BRON_LIST[region] = (time.time(), at, chance.bron_pages(region, rows, at))
+                    log('BRON', region, '%d броней, страниц %d, %.1f с' % (len(rows), n, time.time() - t0))
+        except Exception as e:
+            log('bron', region, e)
+            return show(cid, mid, fail_text())
+    _, at, pages = BRON_LIST[region]
+    page = max(0, min(page, len(pages) - 1))
+    to = lambda n, text: {'text': text, 'callback_data': 'j|%s|%d' % (region, n)}
+    kb = [([to(page - 1, '◂ стр. %d' % page)] if page else []) + ([to(page + 1, 'стр. %d из %d ▸' % (page + 2, len(pages)))]
+                                                              if page + 1 < len(pages) else [])]
+    kb = [r for r in kb if r] + [[{'text': '🔄 Обновить', 'callback_data': 'J|' + region}]]
+    show(cid, mid, pages[page], kb)
+
+
+# ---------- тот же номер во всех регионах (/all) ----------
+
+def cmd_all(cid, arg):
+    """/all 777KYH — что с номером в каждом из девяти регионов: девять страниц номера."""
+    m = re.search(r'(\d{3})\s*([A-Z]{3})', norm(arg))
+    if not m:
+        return say(cid, 'Напиши номер: <code>/all 777KYH</code> — покажу, что с ним во всех регионах.')
+    sym = m.group(1) + m.group(2)
+    regions = sorted(srs.REGIONS)
+
+    def one(region):
+        try:
+            return srs.fetch_plate(region, sym, timeout=15, tries=2)
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(3) as ex:
+        pages = list(ex.map(one, regions))
+    if not any(pages):
+        return say(cid, fail_text())
+    t, lines = now(), []
+    for region, p in zip(regions, pages):
+        if p is None:
+            lines.append('⚪ %s %s — портал не ответил' % (region, srs.REGIONS[region]))
+        elif not p['ok']:
+            lines.append('⚪ %s %s — %s' % (region, srs.REGIONS[region], html.escape(p['msg'])))
+        else:
+            remember(p)
+            c = card.build(p, t)
+            lines.append('%s %s %s — %s' % (card.EMOJI[c['tone']], card.pcmd(region, sym), srs.REGIONS[region],
+                                            html.escape(c['head'])))
+    say(cid, '<b>%s %s во всех регионах</b>\n\n%s\n\nНажми номер — карточка с графиком и кнопкой «Следить».'
+        % (sym[:3], sym[3:], '\n'.join(lines)))
 
 
 # ---------- календарь выходов (/soon) и сводки ----------
@@ -1303,7 +1633,8 @@ def on_message(m):
         return send_name(cid, region, text)
     if cmd == '/stats' and cid == ADMIN:
         return cmd_stats(cid)
-    if cmd.startswith('/') and cmd not in ('/start', '/help', '/list', '/sub', '/mode', '/region', '/blat', '/soon', '/name'):
+    if cmd.startswith('/') and cmd not in ('/start', '/help', '/list', '/sub', '/mode', '/region', '/blat', '/soon', '/name',
+                                           '/bron', '/half', '/all'):
         # быстрый доступ: /777EEF и /02_777EEF — карточка, /EEF и /02_EEF — вся серия, /777 и /02_777 — все с цифрами
         q = cmd[1:].upper()
         mm = re.fullmatch(r'(?:(0[1-9])_)?(\d{3}[A-Z]{3})', q)
@@ -1330,6 +1661,14 @@ def on_message(m):
         return send_nice(cid, '0' + mm.group(1) if mm else region)
     if text.lower() in NICE_WORDS:
         return send_nice(cid, region)
+    if cmd in ('/bron', '/half'):
+        mm = re.fullmatch(r'0?([1-9])', arg.strip())
+        reg = '0' + mm.group(1) if mm else region
+        return cmd_bron(cid, reg) if cmd == '/bron' else send_nice(cid, reg, 'half')
+    if text.lower() in BRON_WORDS:
+        return cmd_bron(cid, region)
+    if cmd == '/all':
+        return cmd_all(cid, arg)
     if cmd == '/name':
         return cmd_name(cid, region, arg)
     if cmd == '/soon':
@@ -1366,6 +1705,7 @@ def on_callback(q):
             e = S.d['masks'].get(rest)
             if e and cid in e['chats']:
                 e['chats'].remove(cid)
+                (e.get('cap') or {}).pop(str(cid), None)
                 if not e['chats']:
                     del S.d['masks'][rest]
                 S.touch()
@@ -1380,6 +1720,15 @@ def on_callback(q):
         name = name_text(mm.group(3)) if mm else None
         done()
         return send_name(cid, mm.group(1), name, o0=mm.group(2) == '1', mid=mid) if name else None
+    if act == 'v':      # другой вариант именного номера — новым сообщением: регион|текст
+        mm = re.fullmatch(r'(0[1-9])\|(.+)', rest)
+        name = name_text(mm.group(2)) if mm else None
+        done()
+        return send_name(cid, mm.group(1), name) if name else None
+    if act in ('j', 'J'):   # брони: j — листать, J — перечитать портал
+        mm = re.fullmatch(r'(0[1-9])(?:\|(\d{1,3}))?', rest)
+        done('Обновляю…' if act == 'J' and mm else '')
+        return cmd_bron(cid, mm.group(1), int(mm.group(2) or 0), mid, fresh=act == 'J') if mm else None
     if act == 'p':      # листаем список: регион|буквы или цифры|страница
         mm = re.fullmatch(r'(0[1-9])\|(%s)\|(\d{1,3})' % LIST_KEY, rest)
         done()
@@ -1429,6 +1778,9 @@ def on_callback(q):
     if act in ('r', 'c'):
         done('Обновляю…' if act == 'r' else '')
         return show_plates(cid, [(region, sym)])
+    if act == 'a':
+        done()
+        return cmd_all(cid, sym)
     done()
 
 
@@ -1456,9 +1808,12 @@ def main():
     tg('setMyCommands', {'commands': [
         {'command': 'soon', 'description': 'Скоро без аукциона'},
         {'command': 'blat', 'description': 'Красивые номера'},
+        {'command': 'half', 'description': 'Скоро подешевеют вдвое'},
+        {'command': 'bron', 'description': 'Брони, которые могут сгореть'},
+        {'command': 'all', 'description': 'Номер во всех регионах: /all 777KYH'},
         {'command': 'name', 'description': 'Именной номер: /name LEXUS'},
         {'command': 'list', 'description': 'За чем слежу'},
-        {'command': 'sub', 'description': 'Маска: /sub 777 или /sub HAH'},
+        {'command': 'sub', 'description': 'Маска: /sub 777, /sub HAH, /sub 777 до 30000'},
         {'command': 'region', 'description': 'Регион по умолчанию'},
         {'command': 'mode', 'description': 'Виджет или картинка'},
         {'command': 'help', 'description': 'Как пользоваться'}]})

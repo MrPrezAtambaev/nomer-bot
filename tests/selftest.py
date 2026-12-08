@@ -17,6 +17,7 @@ os.environ['DATA_DIR'] = TMP
 os.environ.setdefault('BOT_TOKEN', 'test')
 
 import bot       # noqa: E402
+import chance    # noqa: E402
 import forecast  # noqa: E402
 import nice      # noqa: E402
 import series    # noqa: E402
@@ -307,7 +308,7 @@ t = texts()
 assert calls == [('all', '01')] and 'читаю все' in t[0] and t[-1].count('/100') == nice.PER_PAGE, (calls, t)
 cb('b|01|num|2')
 assert texts()[-1].count('/100') == 60 - 2 * nice.PER_PAGE
-assert [len(k) for k in bot.nice_kb('01', 'num', 1, 3)] == [2] + [2] * 5 + [1, 1] and len(bot.nice_kb('01', 'top', 0, 1)) == 7
+assert [len(k) for k in bot.nice_kb('01', 'num', 1, 3)] == [2] + [2] * 6 + [1] and len(bot.nice_kb('01', 'top', 0, 1)) == 7
 assert all(len(b['callback_data']) <= 64 for k in bot.nice_kb('01', 'num', 1, 3) for b in k)
 for bad in ('b|01|xxx|0', 'b|10|top|0', 'b|01|top|0|0', 'f|', 'b|'):
     cb(bad)
@@ -349,15 +350,20 @@ assert bot.find_plates('отдам за 500 сом') == [] and bot.find_plates('
 assert bot.find_plates('500 СОМ') == [('01', '500COM')] == bot.find_plates('500 COM')
 
 # именные номера: всё после /name — имя, регион — из настройки чата; против правил — рисуем и предупреждаем
-assert bot.name_text('vip  01') == 'VIP 01' and bot.name_text('lexus') == 'LEXUS' and bot.name_text('ВОСС') == 'BOCC'
+assert bot.name_text('vip  01') == 'VIP 01' and bot.name_text('lexus') == 'LEXUS' and bot.name_text('LEXUС') == 'LEXUC'
+# кириллица — по звучанию, как в паспорте; у Ж, Х, Ю… второе написание — кнопкой
+assert [bot.name_text(x) for x in ('Нарын', 'акыл', 'Жаныл', 'Чыңгыз', 'Өмүр 7')] == ['NARYN', 'AKYL', 'ZHANYL', 'CHYNGYZ', 'OMUR 7']
+assert bot.name_variants('Жаныл', 'ZHANYL') == ['JANYL'] and bot.name_variants('Ахмед', 'AKHMED') == ['AHMED']
+assert bot.name_variants('nursultan', 'NURSULTAN') == ['NURSULT', 'NRSLTN'] and bot.name_variants('01 kg', '01 KG') == ['KG 01']
+assert bot.name_variants('lexus', 'LEXUS') == ['LEXUS7', 'LEXUS77'] and bot.name_variants('naryn', 'NARYN') == []
 assert bot.name_text('01 kg') == '01 KG' and bot.name_text('1ABC') == '1ABC'
-assert [bot.name_text(x) for x in ('ЛЕКСУС', 'LEX-US', 'ABCDEFGHIJK', '')] == [None] * 4
+assert [bot.name_text(x) for x in ('☺', 'LEX-US', 'ABCDEFGHIJK', '')] == [None] * 4 and bot.name_text('ЛЕКСУС') == 'LEKSUS'
 assert bot.name_breaks('NUZHDOV') == [] == bot.name_breaks('AB 12 345') == bot.name_breaks('KG')
 assert len(bot.name_breaks('01 KG')) == 1 and 'больше 7' in bot.name_breaks('NUZHDOVA')[0]
 texts()
-msg('/name lexus')
-assert last['sendPhoto']['caption'].startswith('<b>Именной номер LEXUS</b> · регион 01'), last['sendPhoto']
-assert 'reply_markup' not in last['sendPhoto']                       # нет буквы O — нечего переключать
+msg('/name naryn')
+assert last['sendPhoto']['caption'].startswith('<b>Именной номер NARYN</b> · регион 01'), last['sendPhoto']
+assert 'reply_markup' not in last['sendPhoto']                       # нет буквы O и вариантов — кнопок нет
 msg('/name 01 kg')                                    # «01 KG» — тоже имя: рисуем и говорим, что так не дадут
 t = texts()[-1]
 assert 'Именной номер 01 KG</b> · регион 01' in t and 'такой не дадут' in t and 'две латинские буквы' in t, t
@@ -380,8 +386,15 @@ assert 'Уже продан: 01 KG VIP01' in texts()[-1]
 msg('/name naryn')
 t = texts()[-1]
 assert 'Уже продан' not in t and 'не дадут' not in t and '63-23-63' in t and len(last['sendPhoto']['caption']) < 1024, t
-msg('/name ЛЕКСУС')
-assert 'только латинские буквы' in texts()[-1]
+msg('/name Жаныл')
+assert 'Именной номер ZHANYL</b> (из «Жаныл»)' in texts()[-1]
+assert last['sendPhoto']['reply_markup']['inline_keyboard'] == [[{'text': '🔁 JANYL', 'callback_data': 'v|01|JANYL'}]]
+cb('v|01|JANYL')                                      # вариант — новым сообщением, не правкой
+assert 'Именной номер JANYL</b> · регион 01' in texts()[-1] and last['sendPhoto']['chat_id'] == CID
+msg('/name lexus')
+assert [b['text'] for b in last['sendPhoto']['reply_markup']['inline_keyboard'][0]] == ['🔁 LEXUS7', '🔁 LEXUS77']
+msg('/name LEX-US')
+assert 'только буквы, цифры' in texts()[-1]
 msg('NARYN')                                          # просто слово по правилам — тоже именной
 assert 'Именной номер NARYN' in texts()[-1]
 msg('01kgNARYN')                                      # без /name и против правил — не угадываем
@@ -548,11 +561,205 @@ if bot.render.png({'title': '', 'region': '04', 'sym': '888WWW', 'place': '', 'u
                    'sub': [], 'rows': [], 'tl': [], 'hot': [], 'warn': None}, NOW[0]):
     assert bot.render.plate('04', '888WWW', 520).size == (520, 112)
 
+# ---------- 08.12.2026: /all, маска с потолком цены, карточка из памяти, /bron, /half ----------
+NOW[0] = dt.datetime(2026, 12, 8, 15, 0)
+srs.health(True)
+down = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('nomer.srs.kg: HTTP 502'))
+
+
+def all_plate(region, sym, timeout=20, tries=3):
+    calls.append(('plate', region, sym))
+    if region == '03':
+        raise RuntimeError('HTTP 502')
+    if region == '05':
+        return {'ok': False, 'msg': 'Запрещённое сочетание', 'region': region, 'sym': sym}
+    free_ = region == '02'
+    return plate(region=region, sym=sym, digits=sym[:3], letters=sym[3:], type='plain', status='free' if free_ else 'sold',
+                 price2=49600, sold=None if free_ else 62000, auctions=[])
+
+
+srs.fetch_plate = all_plate
+calls.clear()
+texts()
+msg('/all 777 kyh')                                   # тот же номер во всех девяти регионах
+t = texts()[-1]
+assert len(calls) == 9 and '777 KYH во всех регионах' in t, (calls, t)
+assert '🟢 /02_777KYH г. Ош — Свободен, без аукциона · 49 600 сом' in t and '🔴 /777KYH' in t, t
+assert '⚪ 03 ' in t and 'портал не ответил' in t and 'Запрещённое сочетание' in t, t
+cb('a|01|777KYH')
+assert '777 KYH во всех регионах' in texts()[-1]
+msg('/all')
+assert 'Напиши номер' in texts()[-1]
+srs.fetch_plate = down
+msg('/all 777KYH')
+assert 'не ответил' in texts()[-1]
+
+# карточка из памяти: портал не ответил — последняя удачная страница с пометкой, когда она прочитана
+srs.fetch_plate = all_plate
+bot.PAGES.clear()
+msg('02 777 KYH')
+assert 'Свободен' in texts()[-1]
+assert last['sendPhoto']['reply_markup']['inline_keyboard'][-1] == [{'text': '🗺 Во всех регионах', 'callback_data': 'a|02|777KYH'}]
+cb('w|02|777KYH')
+texts()
+NOW[0] = dt.datetime(2026, 12, 8, 15, 40)
+srs.fetch_plate = down
+msg('02 777 KYH')
+t = texts()[-1]
+assert 'Портал не ответил — показываю, что было на 15:00' in t and 'Свободен' in t, t
+bot.PAGES.clear()                                     # перезапуск: память пуста, но у номера под слежением страница есть
+msg('02 777 KYH')
+assert 'показываю, что было' in texts()[-1]
+json.dumps(bot.S.d)                                   # страница в состоянии — обычный JSON
+msg('02 777 KYZ')                                     # этот номер ни разу не читали
+assert texts()[-1].startswith('Портал nomer.srs.kg не ответил')
+srs.fetch_plate = all_plate
+cb('u|02|777KYH')
+texts()
+NOW[0] = dt.datetime(2026, 12, 8, 15, 0)
+
+# маска с потолком цены: новые не дороже него и подешевевшие до него; у другого чата той же маски — как раньше
+assert bot.split_cap('777 до 30 000') == ('777', 30000) and bot.split_cap('777 HAH 25000') == ('777 HAH', 25000)
+assert bot.split_cap('02 001') == ('02 001', None) and bot.split_cap('777 до 30к') == ('777', 30000)
+assert bot.split_cap('777 30k сом') == ('777', 30000) and bot.split_cap('777') == ('777', None)
+free = [{'888ABC': 49600, '888XYZ': 31000}]
+srs.fetch_free = lambda r, d='', s='', status='notSold': dict(free[0])
+msg('/sub 888 до 31 000')
+t = texts()[-1]
+assert '888 *** до 31 000 сом' in t and '/888XYZ' in t and '/888ABC' not in t, t
+assert bot.S.d['masks']['01|888|']['cap'] == {'1': 31000}
+bot.on_message({'chat': {'id': 2}, 'text': '/sub 888'})
+texts()
+free[0] = {'888ABC': 31000, '888XYZ': 31000, '888NEW': 49600, '888LOW': 25000}
+bot.check_mask('01|888|')
+t = texts()
+assert len(t) == 2, t
+assert 'до 31 000 сом' in t[0] and '/888LOW — 25 000 сом' in t[0] and '/888ABC — 31 000 сом (было 49 600)' in t[0], t[0]
+assert '/888NEW' not in t[0] and '/888NEW' in t[1] and '/888LOW' in t[1] and '/888ABC' not in t[1], t[1]
+msg('/list')
+assert '01 · 888 *** · до 31 000 сом' in texts()[-1]
+msg('/sub 888')                                       # та же маска без цены — потолок снят
+assert 'не дороже' not in texts()[-1] and 'cap' not in bot.S.d['masks']['01|888|']
+msg('/sub 888 до 40000')
+cb('x|01|888|')
+assert 'cap' not in bot.S.d['masks']['01|888|'] or '1' not in bot.S.d['masks']['01|888|']['cap']
+bot.on_callback({'id': 'q', 'message': {'chat': {'id': 2}, 'message_id': 5}, 'data': 'x|01|888|'})
+assert '01|888|' not in bot.S.d['masks']
+texts()
+
+# /bron: неоплаченные брони по сроку оплаты; страницы — только новым броням
+booked = {'777AAA': 49600, '001NAN': 49600, '222EEE': 33600, '777BBB': 49600, '555CCC': 33600, '444OLD': 1500}
+dues = {'777AAA': ('08.12.2026 16:40', '09.12.2026 16:40', False), '001NAN': ('08.12.2026 00:01', '09.12.2026 00:01', False),
+        '222EEE': ('07.12.2026 22:10', '08.12.2026 22:10', False), '777BBB': ('07.12.2026 14:00', '08.12.2026 14:00', False),
+        '555CCC': ('07.12.2026 10:00', '08.12.2026 10:00', True), '999ZZZ': ('08.12.2026 14:30', '09.12.2026 14:30', False),
+        '444OLD': ('29.09.2026 19:54', '30.09.2026 19:54', False)}
+srs.fetch_free = lambda r, d='', s='', status='notSold': dict(booked) if status == 'booked' else {}
+
+
+def bron_plate(region, sym, timeout=20, tries=3):
+    calls.append(sym)
+    at, due, paid = dues[sym]
+    return plate(region=region, sym=sym, type='plain', status='booked', price2=booked[sym], auctions=[],
+                 bookings=[{'sum': booked[sym], 'at': at, 'due': due, 'paid': paid}])
+
+
+srs.fetch_plate = bron_plate
+calls.clear()
+msg('/bron')
+t = texts()
+assert 'читаю сроки оплаты' in t[0] and sorted(calls) == sorted(booked), (t, calls)
+t = t[-1]
+order = [t.index(x) for x in ('Срок вышел', '/777BBB', 'Сегодня', '/222EEE — 33 600 сом · до 22:10', 'Завтра', '/001NAN', '/777AAA')]
+assert order == sorted(order) and '/555CCC' not in t and 'Оплачено и ждёт оформления ещё 1' in t, t
+assert 'Зависли' in t and '/444OLD 30.09' in t and t.index('/777AAA') < t.index('Зависли'), t
+calls.clear()
+msg('брони')                                          # меньше двух минут назад — из запаса
+assert not calls and '/777AAA' in texts()[-1]
+bot.BRON_LIST['01'] = (time.time() - 100,) + bot.BRON_LIST['01'][1:]
+booked.pop('777AAA')
+booked['999ZZZ'] = 62000
+bot.BRON['01']['777BBB']['t'] -= 700                  # срок вышел, а бронь висит — перечитаем, но не чаще раза в 10 минут
+bot.BRON['01']['444OLD']['t'] -= 700                  # зависшая с сентября — раз в 6 часов
+cb('J|01')
+t = texts()[-1]
+assert sorted(calls) == ['777BBB', '999ZZZ'] and '/999ZZZ' in t and '/777AAA' not in t and '777AAA' not in bot.BRON['01'], calls
+chance.PER_PAGE = 2
+bot.BRON_LIST.clear()
+calls.clear()
+msg('/bron')
+assert not calls and last['sendMessage']['reply_markup']['inline_keyboard'][0] == [
+    {'text': 'стр. 2 из 2 ▸', 'callback_data': 'j|01|1'}], last['sendMessage']
+cb('j|01|1')
+assert sent[-1][0] == 'editMessageText' and '/999ZZZ' in texts()[-1]
+chance.PER_PAGE = 30
+srs.fetch_free = down
+bot.BRON_LIST.clear()
+msg('/bron 2')
+assert 'не ответил' in texts()[-1]
+
+# /half: свободные за 80% стартовой — когда подешевеют вдвое (последние торги + 185 дней)
+half_free = {'777NAN': 49600, '777QXZ': 49600, '777BOS': 49600, '777KOT': 40000, '777FAR': 49600, '123ABC': 1500}
+lasts = {'777NAN': '15.06.2026 12:00', '777QXZ': '01.03.2026 12:00', '777BOS': '01.06.2026 12:00', '777FAR': '01.11.2026 12:00',
+         '777KOT': '01.01.2026 12:00'}
+
+
+def half_plate(region, sym, timeout=20, tries=3):
+    calls.append(sym)
+    start, now_ = (80000, 40000) if sym == '777KOT' else (62000, 49600)      # 40 000 — это 50% от 80 000, а не 80% от 50 000
+    return plate(region=region, sym=sym, type='plain', status='free', price=start, price2=now_,
+                 auctions=[auc(lasts[sym], 'failed'), auc('01.01.2026 10:00', 'failed')])
+
+
+srs.fetch_plate = half_plate
+srs.fetch_all_free = lambda region: dict(half_free)
+assert sorted(chance.half_candidates(half_free, series.AUCTION_START)) == ['777BOS', '777FAR', '777KOT', '777NAN', '777QXZ']
+bot.NICE.clear()
+bot.HALF_NOW, bot.HALF_GAP = 3, 0
+calls.clear()
+msg('/half')
+t = texts()
+assert sorted(calls[:3]) == ['777BOS', '777FAR', '777KOT'] and 'Читаю страницы 3' in ' '.join(t), (calls, t)
+for _ in range(100):                                  # остальные два дочитываются в фоне
+    if not bot.HALF_JOB:
+        break
+    time.sleep(0.05)
+assert not bot.HALF_JOB and sorted(calls) == sorted(lasts), calls
+assert 'Ещё не прочитал' in t[-1] or '/777NAN' in t[-1]
+cb('b|01|half|0')
+t = texts()[-1]
+assert 'со дня на день' in t and '/777BOS — 49 600 → <b>31 000</b>' in t and '≈ 17.12' in t and '/777NAN' in t, t
+assert t.index('/777BOS') < t.index('/777NAN') and 'Ещё не прочитал' not in t, t
+assert not any(x in t for x in ('/777QXZ', '/777KOT', '/777FAR', '/123ABC')), t
+assert '✅ 📉 Скоро −50%' in str(last['editMessageText']['reply_markup'])
+assert json.load(open(os.path.join(TMP, 'half.json')))['01']['777NAN']['half'].startswith('2026-12-17')
+calls.clear()
+half_free['777NAN'] = 31000                           # подешевел — из кандидатов ушёл, страницы не нужны
+bot.NICE.clear()
+cb('b|01|half|0')
+assert not calls and '/777NAN' not in texts()[-1] and '777NAN' not in bot.HALF['01']
+bot.NICE.clear()
+srs.fetch_all_free = broken
+msg('/half')
+assert 'не ответил' in texts()[-1]
+
+# прайс-лист: аукционные цифры и их стартовые цены; не прочитался — прежние
+series.fetch_price_table = down
+bot.refresh_prices()
+assert bot.S.d['prices']['start'] == series.AUCTION_START and len(bot.S.d['prices']['auction']) == 39
+series.fetch_price_table = lambda: {d: [1, 2, 3] for d in series.AUCTION_DIGITS}
+bot.refresh_prices()
+assert bot.S.d['prices']['start']['777'] == [1, 2, 3]
+srs.fetch_plate = lambda region, sym, timeout=20, tries=3: copy.deepcopy(cur[0])
+
 # ---------- клиент портала: списки одной сессией (поддельный портал, сеть не нужна) ----------
 
 class FakePortal:
     """Ведёт себя как списки nomer.srs.kg: сессия по куке, все фильтры одной формой, таблица помнит свою страницу."""
     UUIDS = ['%08d-0000-0000-0000-000000000000' % i for i in range(10)]
+    # свободные — как после перевыпуска портала 08.12.2026, торги — как до него: бот находит поля по подписям
+    IDS = {'plates': {'form': 'j_idt49', 'status': 'j_idt55', 'disc': 'j_idt63', 'made': 'j_idt70', 'region': 'j_idt77'},
+           'auctions': {'form': 'j_idt48', 'status': 'j_idt53', 'region': 'j_idt58'}}
+    LABELS = {'status': 'Макамы', 'disc': 'Арзандатылган', 'made': 'Өндүрүлгөн', 'region': 'Аймагы'}
 
     def __init__(self):
         self.data, self.sess, self.log, self.hook = {}, {}, [], None
@@ -572,8 +779,12 @@ class FakePortal:
             sid = 's%d' % (len(self.log) + 1)
             self.sess[sid] = {'key': None, 'first': 0}
             self.log.append('GET')
-            return sid, ('<input name="javax.faces.ViewState" value="vs"/><select id="%s_input">%s</select>'
-                         % (srs.REGION_FIELD[kind], ''.join('<option value="%s">' % u for u in self.UUIDS)))
+            ids = self.IDS[kind]
+            fields = ''.join('<label class="form-table-label">%s</label><br /><div id="%s"><select id="%s_input">%s</select>'
+                             '</div>' % (self.LABELS[k], v, v, ''.join('<option value="%s">' % u for u in self.UUIDS)
+                                         if k == 'region' else '') for k, v in ids.items() if k != 'form')
+            return sid, ('<form id="j_idt20"><input name="q"/></form><form id="%s"><input name="javax.faces.ViewState" '
+                         'value="vs"/>%s<input name="digits"/></form>' % (ids['form'], fields))
         st = self.sess.get(cookie)
         if st is None:
             self.log.append('expired')
@@ -585,8 +796,11 @@ class FakePortal:
             if self.hook:
                 self.hook()
             return cookie, self.render(kind, self.data.get(st['key'], [])[st['first']:st['first'] + per], None)
-        region = '%02d' % self.UUIDS.index(data[srs.REGION_FIELD[kind] + '_input'])
-        st['key'] = (kind, region, data['j_idt53_input'].rsplit('@', 1)[-1], data['digits'], data['series'])
+        ids = self.IDS[kind]
+        assert data[ids['form']] == ids['form'] == data['javax.faces.partial.execute'], data      # форма — та, что на странице
+        assert all(data[ids[k] + '_input'] == '' for k in ('disc', 'made') if k in ids), data
+        region = '%02d' % self.UUIDS.index(data[ids['region'] + '_input'])
+        st['key'] = (kind, region, data[ids['status'] + '_input'].rsplit('@', 1)[-1], data['digits'], data['series'])
         self.log.append('set')
         rows = self.data.get(st['key'], [])
         return cookie, self.render(kind, rows[st['first']:st['first'] + per], len(rows))      # страница — прежняя!
