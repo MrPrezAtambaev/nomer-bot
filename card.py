@@ -184,8 +184,8 @@ def build(p, now):
 EMOJI = {'good': '🟢', 'warn': '🟠', 'bad': '🔴', 'link': '🔨', 'hint': '⚪'}
 
 
-def caption(c, extra=None, links=True):
-    """Подпись под карточкой: полный текст, читается и без виджета. links=False — без команд бота (для чужих чатов)."""
+def caption(c, extra=None):
+    """Подпись под карточкой: полный текст, читается и без виджета."""
     e = html.escape
     out = ['<b>%s</b> · %s' % (e(c['title']), e(c['place'])), '%s %s' % (EMOJI[c['tone']], e(c['head']))]
     out += [e(x) for x in c['sub']]
@@ -195,8 +195,7 @@ def caption(c, extra=None, links=True):
         out.append('')
         mark = {'good': '🟢', 'warn': '🟠', 'hint': '▫️', 'text': '🔹'}
         out += ['%s <b>%s</b> — %s' % (mark.get(t, '▫️'), e(a), e(b)) for a, b, t in c['rows']]
-    if links:
-        out += ['', 'Вся серия: %s · все с цифрами: %s' % (scmd(c['region'], c['sym'][3:]), scmd(c['region'], c['sym'][:3]))]
+    out += ['', 'Вся серия: %s · все с цифрами: %s' % (scmd(c['region'], c['sym'][3:]), scmd(c['region'], c['sym'][:3]))]
     if extra:
         out += ['', extra]
     return '\n'.join(out)

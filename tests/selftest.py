@@ -499,22 +499,6 @@ srs.fetch_auctions = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('nomer.s
 msg('/soon')
 assert 'не ответил' in texts()[-1]
 
-# инлайн: «@бот 777 KYH» в чужом чате — карточка без команд бота, со ссылкой «открыть в боте»
-srs.fetch_plate = lambda region, sym, timeout=20, tries=3: plate(sym=sym, region=region, type='plain', status='free', price=42000)
-bot.on_inline({'id': 'iq', 'query': '02 777 kyh', 'from': {'id': CID}})
-r = last['answerInlineQuery']['results']
-assert len(r) == 1 and r[0]['title'] == '02 KG 777 KYH' and 'Свободен' in r[0]['description'], r
-assert '/KYH' not in r[0]['input_message_content']['message_text'] and 'start=02_777KYH' in str(r[0]['reply_markup'])
-bot.on_inline({'id': 'iq', 'query': 'привет', 'from': {'id': CID}})
-assert last['answerInlineQuery']['results'] == [] and 'button' in last['answerInlineQuery']
-calls.clear()
-srs.fetch_plate = lambda region, sym, timeout=20, tries=3: (calls.append((region, sym)) or plate(sym=sym))
-for text_, want in [('/start 02_777KYH', ('02', '777KYH')), ('/start 777kyh', ('01', '777KYH'))]:
-    calls.clear()
-    msg(text_)
-    assert calls == [want], (text_, calls)
-texts()
-assert bot.on_callback({'id': 'q', 'data': 'c|01|777KYH'})['ok']                        # кнопка инлайн-сообщения
 
 # портал лежит: человеку — с какого времени, владельцу — одно сообщение о сбое и одно, когда ожил
 srs.health(True)

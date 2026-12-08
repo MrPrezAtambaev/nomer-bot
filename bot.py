@@ -42,7 +42,6 @@ KEEP = 20           # сколько последних запросов каж�
 IDLE = 600          # обычная проверка номера, сек
 MASK_IDLE = 900     # обычная проверка маски, сек
 DOWN_ALERT = 600    # портал молчит дольше — пишем владельцу (и ещё раз, когда оживёт)
-BOT_NAME = ['akyl_nomer_bot']       # имя бота для ссылок t.me/…?start=; при запуске берём из getMe
 
 
 def now():
@@ -818,8 +817,7 @@ HELP = (
     'Ещё так: <code>/sub HAH</code>, <code>/sub 02 001</code>, <code>/sub 777 HAH</code>\n'
     '/list — за чем слежу, там же отписка\n'
     '/region — регион по умолчанию\n'
-    '/mode — карточка виджетом или картинкой\n\n'
-    'В любом чате: напиши <code>@%s 777 KYH</code> — и отправь карточку собеседнику.'
+    '/mode — карточка виджетом или картинкой'
 )
 
 
@@ -1285,13 +1283,9 @@ def on_message(m):
         mm = re.fullmatch(r'(?:(0[1-9])_)?(%s)' % LIST_KEY, q)
         if mm:
             return send_list(cid, mm.group(1) or DEFAULT_REGION, mm.group(2))
-        return say(cid, HELP % (region_title(region), BOT_NAME[0]))
-    if cmd == '/start' and re.fullmatch(r'(?:0[1-9]_)?\d{3}[A-Za-z]{3}', arg.strip()):
-        # ссылка t.me/бот?start=777KYH из карточки, отправленной в другой чат; без региона — 01, как у команд
-        q = arg.strip().upper()
-        return show_plates(cid, [(q[:2], q[3:]) if '_' in q else (DEFAULT_REGION, q)])
+        return say(cid, HELP % region_title(region))
     if cmd in ('/start', '/help'):
-        say(cid, HELP % (region_title(region), BOT_NAME[0]))
+        say(cid, HELP % region_title(region))
         if cmd == '/start' and 'region' not in S.chat(cid):     # первый запуск — один раз спрашиваем регион
             cmd_region(cid, intro='Для начала выбери регион — в нём буду искать, когда регион не указан. '
                                   'Сменить потом: /region')
@@ -1331,47 +1325,7 @@ def on_message(m):
              'или три цифры — <code>777</code>. Именной — <code>/name LEXUS</code>. /help')
 
 
-def deep(region, sym):
-    return sym if region == DEFAULT_REGION else '%s_%s' % (region, sym)
-
-
-def on_inline(q):
-    """Инлайн: «@бот 777 KYH» в любом чате — карточка номера, чтобы отправить её собеседнику."""
-    text, user = q.get('query') or '', q.get('from') or {}
-    with S.lock:
-        region = (S.d['chats'].get(str(user.get('id'))) or {}).get('region') or DEFAULT_REGION
-    plates = find_plates(text, region)[:3]
-    results = []
-    for region, sym in plates:
-        try:
-            p = srs.fetch_plate(region, sym, timeout=8, tries=1)
-        except Exception:
-            continue
-        if not p['ok']:
-            results.append({'type': 'article', 'id': '%s-%s' % (region, sym), 'title': '%s KG %s %s' % (region, sym[:3], sym[3:]),
-                            'description': p['msg'], 'input_message_content': {
-                                'message_text': '<b>%s KG %s %s</b>\n%s' % (region, sym[:3], sym[3:], html.escape(p['msg'])),
-                                'parse_mode': 'HTML'}})
-            continue
-        c = card.build(p, now())
-        results.append({
-            'type': 'article', 'id': '%s-%s' % (region, sym), 'title': c['title'], 'description': c['head'],
-            'input_message_content': {'message_text': card.caption(c, links=False), 'parse_mode': 'HTML',
-                                      'link_preview_options': {'is_disabled': True}},
-            'reply_markup': {'inline_keyboard': [[
-                {'text': '🌐 Страница номера', 'url': c['url']},
-                {'text': '🤖 Открыть в боте', 'url': 'https://t.me/%s?start=%s' % (BOT_NAME[0], deep(region, sym))}]]}})
-    payload = {'inline_query_id': q['id'], 'results': results, 'cache_time': 30}
-    if not plates:
-        payload['button'] = {'text': 'Напиши номер, например 777 KYH', 'start_parameter': 'help'}
-    r = tg('answerInlineQuery', payload)
-    if plates:
-        log('INLINE', user.get('id'), who(user), '|', ' '.join(text.split())[:60], '' if r.get('ok') else r.get('description'))
-
-
 def on_callback(q):
-    if 'message' not in q:      # кнопка под сообщением, отправленным через инлайн в чужой чат: у нас таких нет
-        return tg('answerCallbackQuery', {'callback_query_id': q['id']})
     cid = q['message']['chat']['id']
     mid = q['message']['message_id']
     act, _, rest = (q.get('data') or '').partition('|')
@@ -1461,11 +1415,8 @@ def main():
     me = tg('getMe')
     if not me.get('ok'):
         sys.exit('getMe: %s' % me.get('description'))
-    BOT_NAME[0] = me['result']['username']
     SOON.update(soon_load())
-    log('бот @%s, номеров под слежением %d, масок %d, инлайн %s' % (
-        BOT_NAME[0], len(S.d['watch']), len(S.d['masks']), 'включён' if me['result'].get('supports_inline_queries')
-        else 'выключен (BotFather → /setinline)'))
+    log('бот @%s, номеров под слежением %d, масок %d' % (me['result']['username'], len(S.d['watch']), len(S.d['masks'])))
     try:
         t0 = time.time()
         ok = srs.fetch_plate('01', '777AAA', timeout=15, tries=2)['ok']
@@ -1490,14 +1441,12 @@ def main():
                 on_message(u['message'])
             elif 'callback_query' in u:
                 on_callback(u['callback_query'])
-            elif 'inline_query' in u:
-                on_inline(u['inline_query'])
         except Exception:
             log('update', traceback.format_exc())
 
     while True:
         r = tg('getUpdates', {'offset': S.d.get('offset', 0), 'timeout': 50,
-                              'allowed_updates': ['message', 'callback_query', 'inline_query']}, timeout=70)
+                              'allowed_updates': ['message', 'callback_query']}, timeout=70)
         if not r.get('ok'):
             log('getUpdates', r.get('description'))
             time.sleep(3)
