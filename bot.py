@@ -265,25 +265,39 @@ def note(cid, user, text=None, button=None):
     log('IN', cid, name, '|', ' '.join(text.split())[:200] if text is not None else 'кнопка %s' % button)
 
 
+STATS_MAX = 60      # столько чатов показывает /stats — самые разговорчивые; это 5–6 сообщений
+
+
 def cmd_stats(cid):
+    """Кто писал боту. Длинный отчёт — несколькими сообщениями, по границе чатов: резать текст посередине нельзя —
+    до 12.12.2026 он обрезался на 3900–4000 знаках, и последние чаты пропадали, а разрезанный тег сломал бы всё."""
     with S.lock:
         chats = sorted(S.d['chats'].items(), key=lambda kv: -kv[1].get('n', 0))
         since = S.d.get('since')
     e = html.escape
-    lines = ['<b>Кто писал боту</b> — чатов %d, счёт с %s' % (len(chats), since or '—')]
-    for k, ch in chats[:25]:
-        lines.append('\n• %s<b>%s</b> · <code>%s</code> · регион %s' % ('⛔ ' if banned(k) else '',
-                                                                   e(ch.get('name') or 'имя ещё не видел'), k,
-                                                                   ch.get('region') or DEFAULT_REGION))
+    blocks = ['<b>Кто писал боту</b> — чатов %d, счёт с %s' % (len(chats), since or '—')]
+    for k, ch in chats[:STATS_MAX]:
+        lines = ['• %s<b>%s</b> · <code>%s</code> · регион %s' % ('⛔ ' if banned(k) else '',
+                                                                e(ch.get('name') or 'имя ещё не видел'), k,
+                                                                ch.get('region') or DEFAULT_REGION)]
         if not ch.get('n') and not ch.get('cb'):
             lines.append('  с начала счёта не писал')
-            continue
-        lines.append('  сообщений %d, нажатий кнопок %d, последний раз %s' % (ch.get('n', 0), ch.get('cb', 0), ch.get('last')))
-        if ch.get('q'):
-            lines.append('  ' + ' · '.join('%s <code>%s</code>' % (t, e(q)) for t, q in ch['q'][-10:]))
-    if len(chats) > 25:
-        lines.append('\n… и ещё %d' % (len(chats) - 25))
-    say(cid, ('\n'.join(lines)[:3900] + '\n\nЗаблокировать: <code>/ban id</code>, список и разблокировать — /ban'))
+        else:
+            lines.append('  сообщений %d, нажатий кнопок %d, последний раз %s'
+                         % (ch.get('n', 0), ch.get('cb', 0), ch.get('last')))
+            if ch.get('q'):
+                lines.append('  ' + ' · '.join('%s <code>%s</code>' % (t, e(q)) for t, q in ch['q'][-10:]))
+        blocks.append('\n'.join(lines))
+    if len(chats) > STATS_MAX:
+        blocks.append('… и ещё %d' % (len(chats) - STATS_MAX))
+    blocks.append('Заблокировать: <code>/ban id</code>, список и разблокировать — /ban')
+    msgs = ['']
+    for b in blocks:
+        if msgs[-1] and len(msgs[-1]) + 2 + len(b) > 3800:
+            msgs.append('')
+        msgs[-1] += ('\n\n' if msgs[-1] else '') + b
+    for text in msgs:
+        say(cid, text)
 
 
 # ---------- блокировка чатов (/ban, /unban — только владельцу) ----------

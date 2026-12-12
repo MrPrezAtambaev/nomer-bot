@@ -338,6 +338,17 @@ bot.ADMIN = CID
 bot.on_message({'chat': {'id': CID}, 'from': {'first_name': 'Тест', 'username': 'tester'}, 'text': '/stats'})
 t = texts()[0]
 assert 'Кто писал боту' in t and 'Тест @tester' in t and 'сообщений %d' % (n0 + 3) in t and '888 &lt;KYH&gt;' in t, t
+# много чатов — несколько сообщений, по границе чатов, ничего не теряется (до 12.12 хвост обрезался)
+saved_chats = copy.deepcopy(bot.S.d['chats'])
+for i in range(40):
+    bot.S.d['chats'][str(1000 + i)] = {'name': 'Чат %d' % i, 'n': 50 - i, 'cb': 1, 'last': '12.12.2026 14:00',
+                                       'q': [['12.12 14:%02d' % j, '/sub %03d & <b>' % j] for j in range(20)]}
+bot.on_message({'chat': {'id': CID}, 'from': {'first_name': 'Тест', 'username': 'tester'}, 'text': '/stats'})
+t = texts()
+assert len(t) > 1 and all(len(x) <= 3800 for x in t), [len(x) for x in t]
+assert all('<code>%d</code>' % (1000 + i) in ''.join(t) for i in range(40)) and '/ban id' in t[-1], t
+assert all(x.count('<b>') == x.count('</b>') and x.count('<code>') == x.count('</code>') for x in t)
+bot.S.d['chats'] = saved_chats
 
 # перенос состояния через STATE_SEED
 bot.S.save(force=True)
