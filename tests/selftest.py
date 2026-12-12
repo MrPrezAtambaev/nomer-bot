@@ -24,6 +24,7 @@ import series    # noqa: E402
 import srs       # noqa: E402
 
 REAL_FREE, REAL_AUCTIONS, REAL_ALL = srs.fetch_free, srs.fetch_auctions, srs.fetch_all_free      # дальше их подменяют
+REAL_THROTTLE = srs._throttle
 
 sent = []
 last = {}       # метод Telegram -> последний payload
@@ -1004,5 +1005,122 @@ assert bot._tg_post('sendMessage', b'{}', 'application/json', 5)[0] == 200
 assert [c.name for c in bot._tg_idle] == ['new'] and bot._tg_idle[0].calls == ['sendMessage'], bot._tg_idle
 bot.http.client.HTTPSConnection = real_conn
 bot._tg_idle[:] = []
+
+# ---------- 12.12.2026: очередь к порталу, потолок слежения, один список на двоих ----------
+
+# очередь: горячий номер — первым, потом человек, потом фон; внутри приоритета — по приходу
+def queue(*who, age=8):
+    srs.AGE, order = age, []
+    srs._last[0] = time.monotonic() + 0.3       # ближайшее окно — через 0,55 с: все успеют встать в очередь
+
+    def one(name, p):
+        with srs.priority(p):
+            REAL_THROTTLE()
+        order.append(name)
+    ts = []
+    for name, p in who:
+        ts.append(threading.Thread(target=one, args=(name, p)))
+        ts[-1].start()
+        time.sleep(0.05)
+    for x in ts:
+        x.join()
+    srs.AGE = 8
+    return order
+
+
+assert queue(('фон', srs.BACK), ('человек', srs.HUMAN), ('фон2', srs.BACK), ('горячий', srs.HOT)) == \
+    ['горячий', 'человек', 'фон', 'фон2']
+assert queue(('фон', srs.BACK), ('человек', srs.HUMAN), age=0.2) == ['фон', 'человек']     # фон ждал дольше AGE
+assert not srs._waiters
+# приоритет переходит в пул потоков вместе с задачей; по умолчанию — человек
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+with srs.priority(srs.BACK), ThreadPoolExecutor(2) as ex:
+    assert list(ex.map(srs.carry(lambda _: srs.prio()), [1, 2])) == [srs.BACK, srs.BACK]
+assert srs.prio() == srs.HUMAN
+
+# горячие минуты номера проверяются вперёд людей, остальное время — фоном
+e = {'hot': ['2026-12-14T00:00:00']}
+assert bot.watch_prio(e, dt.datetime(2026, 12, 13, 20, 0)) == srs.BACK
+assert bot.watch_prio(e, dt.datetime(2026, 12, 13, 23, 52)) == srs.HOT
+assert bot.watch_prio(e, dt.datetime(2026, 12, 14, 0, 5)) == srs.HOT
+assert bot.watch_prio(e, dt.datetime(2026, 12, 14, 1, 0)) == srs.BACK
+
+# потолок на всех: слежения много — обычные проверки растягиваются, горячие минуты — нет; сверх потолка не берём
+saved = copy.deepcopy({k: bot.S.d[k] for k in ('watch', 'masks')})
+assert bot.stretch() == 1.0
+bot.S.d['masks'] = {}
+bot.S.d['watch'] = {'01-%03dAAA' % i: {'region': '01', 'sym': '%03dAAA' % i, 'chats': [5], 'hot': []}
+                     for i in range(900)}
+assert bot.stretch() == 1.5 and bot.delay_for({'hot': []}, NOW[0]) == 900
+assert bot.delay_for({'hot': ['2026-12-14T00:00:00']}, dt.datetime(2026, 12, 13, 23, 59, 30)) == 2
+bot.S.d['masks'] = {'01|%03d|' % i: {'chats': [5]} for i in range(120)}
+assert bot.mask_delay(dt.datetime(2026, 12, 14, 0, 1)) == 80        # 120 масок в полночь — не чаще 1,5 в секунду
+assert bot.mask_delay(dt.datetime(2026, 12, 13, 10, 0)) == round(900 * (900 / 600 + 120 / 900), 6)
+bot.S.d['watch'].update({'01-%03dBBB' % i: {'region': '01', 'sym': '%03dBBB' % i, 'chats': [5], 'hot': []}
+                         for i in range(100)})
+p = plate(sym='001HAI', status='waiting', auctions=[auc('29.11.2026 12:55', 'failed')])
+c = bot.card.build(p, NOW[0])
+assert 'больше портал не потянет' in bot.add_watch(CID, '01', '001HAI', p, c)
+assert bot.add_watch(CID, '01', '000AAA', p, c) == '' and CID in bot.S.d['watch']['01-000AAA']['chats']    # уже есть
+bot.S.d['masks'].update({'01|%03d|X' % i: {'chats': [5]} for i in range(880)})
+texts()
+msg('/sub 888')
+assert 'больше портал не потянет' in texts()[0] and '01|888|' not in bot.S.d['masks']
+bot.S.d.update(saved)
+
+# один список на двоих: двое попросили 555 разом — портал читаем один раз, оба получают готовый
+bot.LISTS.pop(('01', '555'), None)
+reads, gate = [], threading.Event()
+
+
+def slow(region, digits, t):
+    reads.append(digits)
+    gate.wait(2)
+    return series_real._blank({'555ABC': 9000})
+
+
+real_digits, bot.series.collect_digits = bot.series.collect_digits, slow
+texts()
+a = threading.Thread(target=bot.send_list, args=(1, '01', '555'))
+b = threading.Thread(target=bot.send_list, args=(2, '01', '555'))
+a.start()
+time.sleep(0.1)
+b.start()
+time.sleep(0.1)
+gate.set()
+a.join()
+b.join()
+bot.series.collect_digits = real_digits
+t = texts()
+assert reads == ['555'] and sum('/555ABC' in x for x in t) == 2, (reads, t)
+
+# блокировка: только владельцу; заблокированному — тишина, его слежение, маски и сводка сняты; /unban — вернуть
+bot.ADMIN, BAD = CID, 77
+bot.S.d['chats'][str(BAD)] = {'name': 'Спамер', 'soon': '01', 'n': 3}
+bot.S.d['watch']['01-123ABC'] = {'region': '01', 'sym': '123ABC', 'chats': [BAD], 'hot': []}
+bot.S.d['watch']['01-124ABC'] = {'region': '01', 'sym': '124ABC', 'chats': [BAD, CID], 'hot': []}
+bot.S.d['masks']['01|123|'] = {'chats': [BAD], 'cap': {str(BAD): 5000}}
+texts()
+bot.on_message({'chat': {'id': BAD}, 'from': {'first_name': 'Спамер'}, 'text': '/unban 77'})      # не владельцу — справка
+assert 'Номера' in texts()[0]
+msg('/ban %d' % BAD)
+t = texts()[0]
+assert 'Спамер' in t and 'номеров 2, масок 1, вечерняя сводка' in t and bot.banned(BAD), t
+assert '01-123ABC' not in bot.S.d['watch'] and bot.S.d['watch']['01-124ABC']['chats'] == [CID]
+assert '01|123|' not in bot.S.d['masks'] and 'soon' not in bot.S.d['chats'][str(BAD)]
+bot.on_message({'chat': {'id': BAD}, 'text': '777KYH'})
+bot.on_callback({'id': 'q', 'message': {'chat': {'id': BAD}, 'message_id': 5}, 'data': 'c|01|888KYH'})
+assert not sent and bot.S.d['chats'][str(BAD)]['n'] == 4, sent               # ни ответа, ни счёта
+msg('/ban')
+assert '/unban 77' in texts()[0]
+msg('/stats')
+assert '⛔ <b>Спамер' in texts()[0]
+msg('/ban %d' % CID)
+assert 'Себя' in texts()[0] and not bot.banned(CID)
+msg('/unban %d' % BAD)
+assert 'разблокирован' in texts()[0] and not bot.banned(BAD)
+bot.on_message({'chat': {'id': BAD}, 'text': '/help'})
+assert 'Номера' in texts()[0]
+del bot.S.d['watch']['01-124ABC']
 
 print('OK: все сценарии прошли')

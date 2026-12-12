@@ -2,9 +2,11 @@
 
 Страницу номера читаем без сессии, поэтому язык по умолчанию кыргызский — метки ниже на нём.
 """
+import contextlib
 import datetime as dt
 import html
 import http.client
+import itertools
 import re
 import ssl
 import threading
@@ -32,9 +34,68 @@ MSG = [
     ('Туура эмес аймак', 'Регион — от 01 до 09.'),
 ]
 
-_gate = threading.Lock()
 _last = [0.0]
 MIN_GAP = 0.25      # не чаще 4 запросов в секунду на весь бот
+
+# Очередь к порталу. Запросов в секунду всего 4, и кто их получит первым, решает приоритет потока: номер под
+# слежением в свои горячие минуты (выход в 00:00, срок брони), потом человек, который ждёт ответа, потом фон —
+# обычные проверки номеров и масок, календарь, прайс. Внутри одного приоритета — по очереди прихода. Кто ждёт
+# дольше AGE секунд, встаёт в общую очередь как горячий: так фон не простаивает, пока кто-то читает длинный список.
+HOT, HUMAN, BACK = 0, 1, 2
+AGE = 8
+_tl = threading.local()
+_cond = threading.Condition()
+_waiters = []           # (приоритет, номер в очереди, с какого момента ждёт)
+_seq = itertools.count()
+
+
+def prio():
+    """Приоритет запросов этого потока. Кто не задал — человек: так и обработчики сообщений."""
+    return getattr(_tl, 'prio', HUMAN)
+
+
+def set_prio(p):
+    """Приоритет для всего потока — для потоков, которые заняты только фоном."""
+    _tl.prio = p
+
+
+@contextlib.contextmanager
+def priority(p):
+    old = prio()
+    _tl.prio = p
+    try:
+        yield
+    finally:
+        _tl.prio = old
+
+
+def carry(fn):
+    """Для пула потоков: fn в чужом потоке спрашивает портал с приоритетом того, кто её отдал."""
+    p = prio()
+
+    def run(*a, **k):
+        with priority(p):
+            return fn(*a, **k)
+    return run
+
+
+def _throttle():
+    me = (prio(), next(_seq), time.monotonic())
+    with _cond:
+        _waiters.append(me)
+        try:
+            while True:
+                t = time.monotonic()
+                first = min(_waiters, key=lambda w: (w[0] if t - w[2] < AGE else HOT, w[1]))
+                wait = _last[0] + MIN_GAP - t
+                if first is me and wait <= 0:
+                    _last[0] = t
+                    return
+                # не первый — ждём, пока кто-то пройдёт; порядок меняется и со временем (AGE), поэтому не дольше шага
+                _cond.wait(wait if first is me else MIN_GAP)
+        finally:
+            _waiters.remove(me)
+            _cond.notify_all()
 
 
 # Один TLS-контекст на все соединения. Свой контекст на каждое новое соединение — это заново читать системные
@@ -64,14 +125,6 @@ def down_for():
 def down_info():
     """-> (с какого времени, последняя ошибка) или None."""
     return (_down['since'], _down['err']) if _down['since'] else None
-
-
-def _throttle():
-    with _gate:
-        wait = _last[0] + MIN_GAP - time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
-        _last[0] = time.monotonic()
 
 
 HOST = 'nomer.srs.kg'
@@ -491,7 +544,7 @@ def fetch_all_free(region):
     size = -(-pages // max(1, min(4, pages // 4)))
     res = {}
     with ThreadPoolExecutor(4) as ex:
-        for part in ex.map(read, [range(i, min(i + size, pages)) for i in range(0, pages, size)]):
+        for part in ex.map(carry(read), [range(i, min(i + size, pages)) for i in range(0, pages, size)]):
             res.update(part)
     if len(res) < total * 0.95:
         raise RuntimeError('nomer.srs.kg: пришло %d номеров из %d' % (len(res), total))
@@ -571,7 +624,7 @@ def fetch_auctions(region, digits='', series='', status=AUC_PLANNED, since=None,
             parts = [read(range(pages))]
         else:
             with ThreadPoolExecutor(k) as ex:
-                parts = list(ex.map(read, [range(i, pages, k) for i in range(k)]))
+                parts = list(ex.map(carry(read), [range(i, pages, k) for i in range(k)]))
         seen, rows = set(), []
         for a in sorted((a for part in parts for a in part if not past(a)), key=lambda a: a['at'], reverse=since is not None):
             if (a['sym'], a['at']) not in seen:     # пока читали, список сдвинулся — та же строка могла прийти дважды
@@ -580,5 +633,5 @@ def fetch_auctions(region, digits='', series='', status=AUC_PLANNED, since=None,
         return rows
     size = -(-pages // max(1, min(4, pages // 8)))
     with ThreadPoolExecutor(4) as ex:
-        parts = list(ex.map(read, [range(i, min(i + size, pages)) for i in range(0, pages, size)]))
+        parts = list(ex.map(carry(read), [range(i, min(i + size, pages)) for i in range(0, pages, size)]))
     return [a for part in parts for a in part]

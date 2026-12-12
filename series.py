@@ -48,7 +48,7 @@ def _pages(region, syms, threads=4):
             return None
 
     with ThreadPoolExecutor(threads) as ex:
-        return list(ex.map(one, syms))
+        return list(ex.map(srs.carry(one), syms))
 
 
 def _blank(free):
@@ -134,8 +134,10 @@ def collect_digits(region, digits, now):
     """
     with ThreadPoolExecutor(2) as ex:
         # свободные и забронированные — в одном потоке: это одна сессия портала, второй список стоит один запрос
-        f_sale = ex.submit(lambda: (srs.fetch_free(region, digits), srs.fetch_free(region, digits, '', 'booked')))
-        f_fail = ex.submit(srs.fetch_auctions, region, digits, '', srs.AUC_FAILED, now - dt.timedelta(days=RECENT))
+        f_sale = ex.submit(srs.carry(lambda: (srs.fetch_free(region, digits),
+                                              srs.fetch_free(region, digits, '', 'booked'))))
+        f_fail = ex.submit(srs.carry(srs.fetch_auctions), region, digits, '', srs.AUC_FAILED,
+                           now - dt.timedelta(days=RECENT))
         plan = {a['sym']: a for a in srs.fetch_auctions(region, digits)}
         (free, booked), failed = f_sale.result(), f_fail.result()
     out = _blank(free)

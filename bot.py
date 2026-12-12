@@ -43,6 +43,12 @@ ADMIN = int(os.environ.get('ADMIN_CHAT') or 376894754)      # чат владе�
 KEEP = 20           # сколько последних запросов каждого чата помним для /stats
 IDLE = 600          # обычная проверка номера, сек
 MASK_IDLE = 900     # обычная проверка маски, сек
+# Потолок на всех. Обычные проверки номеров и масок вместе берут у портала в среднем не больше BG_RATE запросов
+# в секунду из четырёх: когда слежения больше, они растягиваются (stretch), а горячие минуты — нет. Маски с 00:00
+# до 00:06 — не больше NIGHT_MASK_RATE. Новых номеров и масок сверх MAX_*_ALL не берём: дальше проверки
+# растянулись бы почти втрое, а в полночь портал всё равно не успел бы. Тот же номер у другого чата — не новый.
+BG_RATE, NIGHT_MASK_RATE = 1.0, 1.5
+MAX_WATCH_ALL, MAX_MASKS_ALL = 1000, 1000
 DOWN_ALERT = 600    # портал молчит дольше — пишем владельцу (и ещё раз, когда оживёт)
 
 
@@ -266,8 +272,9 @@ def cmd_stats(cid):
     e = html.escape
     lines = ['<b>Кто писал боту</b> — чатов %d, счёт с %s' % (len(chats), since or '—')]
     for k, ch in chats[:25]:
-        lines.append('\n• <b>%s</b> · <code>%s</code> · регион %s' % (e(ch.get('name') or 'имя ещё не видел'), k,
-                                                                 ch.get('region') or DEFAULT_REGION))
+        lines.append('\n• %s<b>%s</b> · <code>%s</code> · регион %s' % ('⛔ ' if banned(k) else '',
+                                                                   e(ch.get('name') or 'имя ещё не видел'), k,
+                                                                   ch.get('region') or DEFAULT_REGION))
         if not ch.get('n') and not ch.get('cb'):
             lines.append('  с начала счёта не писал')
             continue
@@ -276,7 +283,62 @@ def cmd_stats(cid):
             lines.append('  ' + ' · '.join('%s <code>%s</code>' % (t, e(q)) for t, q in ch['q'][-10:]))
     if len(chats) > 25:
         lines.append('\n… и ещё %d' % (len(chats) - 25))
-    say(cid, '\n'.join(lines)[:4000])
+    say(cid, ('\n'.join(lines)[:3900] + '\n\nЗаблокировать: <code>/ban id</code>, список и разблокировать — /ban'))
+
+
+# ---------- блокировка чатов (/ban, /unban — только владельцу) ----------
+
+def banned(cid):
+    return str(cid) in (S.d.get('banned') or {})
+
+
+def cmd_ban(cid, arg, on=True):
+    """/ban id — бот молча пропускает всё от этого чата и снимает его слежение, маски и вечернюю сводку.
+    Писать боту ему Telegram не запретит: сообщения дойдут, но ответа не будет. /unban id — вернуть.
+    /ban без id — кто заблокирован."""
+    m = re.fullmatch(r'-?\d+', arg.strip())
+    with S.lock:
+        bans = S.d.setdefault('banned', {})
+        if not m:
+            if not bans:
+                return say(cid, 'Заблокированных нет. Заблокировать: <code>/ban id</code> — id чата есть в /stats.')
+            return say(cid, '<b>Заблокированы</b>\n' + '\n'.join(
+                '• <b>%s</b> · <code>%s</code> · с %s — <code>/unban %s</code>'
+                % (html.escape(b.get('name') or '?'), k, b.get('at'), k) for k, b in bans.items()))
+        k = str(int(m.group()))
+        name = (S.d['chats'].get(k) or {}).get('name') or 'чат %s' % k
+        if not on:
+            if bans.pop(k, None) is None:
+                return say(cid, '%s и так не заблокирован.' % html.escape(name))
+            S.touch()
+            log('UNBAN', k, name)
+            return say(cid, '✅ <b>%s</b> разблокирован: бот снова ему отвечает. Слежение и маски не вернулись — '
+                            'он их заведёт сам.' % html.escape(name))
+        if int(k) == ADMIN:
+            return say(cid, 'Себя заблокировать нельзя.')
+        if k in bans:
+            return say(cid, '%s уже заблокирован.' % html.escape(name))
+        watch = masks = 0
+        for store in (S.d['watch'], S.d['masks']):
+            for key, e in list(store.items()):
+                if int(k) in e['chats']:
+                    e['chats'].remove(int(k))
+                    (e.get('cap') or {}).pop(k, None)
+                    if store is S.d['watch']:
+                        watch += 1
+                    else:
+                        masks += 1
+                    if not e['chats']:
+                        del store[key]
+        eve = (S.d['chats'].get(k) or {}).pop('soon', None)
+        bans[k] = {'name': name, 'at': now().strftime('%d.%m.%Y %H:%M')}
+        S.touch()
+    NAME_WAIT.pop(int(k), None)
+    log('BAN', k, name, 'номеров %d, масок %d' % (watch, masks))
+    say(cid, '⛔ <b>%s</b> заблокирован: на его сообщения и кнопки бот не отвечает. Снято со слежения: номеров %d, '
+             'масок %d%s. Писать боту он сможет — Telegram этого не запрещает, но ответа не получит.\n'
+             'Вернуть: <code>/unban %s</code>' % (html.escape(name), watch, masks,
+                                                 ', вечерняя сводка' if eve else '', k))
 
 
 def watching(cid, region, sym):
@@ -610,7 +672,7 @@ def refresh_entry(e, p, c):
 
 def delay_for(e, t):
     """Через сколько секунд проверить номер снова: чем ближе важный момент, тем чаще."""
-    d = IDLE
+    d = IDLE * stretch()
     for iso in e.get('hot', []):
         gap = (t - dt.datetime.fromisoformat(iso)).total_seconds()      # <0 — до момента
         if -45 <= gap <= 180:
@@ -626,17 +688,33 @@ def delay_for(e, t):
     return d
 
 
+def watch_prio(e, t):
+    """Горячие минуты номера — вперёд людей и фона: 111 HAH бронируют в 00:01. Остальное время — фон."""
+    return srs.HOT if delay_for(e, t) <= 30 else srs.BACK
+
+
+def stretch():
+    """Во сколько раз растянуть обычные проверки, чтобы все вместе они не брали у портала больше BG_RATE."""
+    with S.lock:
+        n, m = len(S.d['watch']), len(S.d['masks'])
+    return max(1.0, (n / IDLE + m / MASK_IDLE) / BG_RATE)
+
+
 def add_watch(cid, region, sym, p, c):
+    """-> '' или почему не взяли."""
     with S.lock:
         mine = sum(1 for e in S.d['watch'].values() if cid in e['chats'])
         if mine >= MAX_WATCH:
-            return False
+            return 'Уже %d номеров — убери лишние в /list' % MAX_WATCH
+        if wkey(region, sym) not in S.d['watch'] and len(S.d['watch']) >= MAX_WATCH_ALL:
+            log('FULL watch', len(S.d['watch']))
+            return 'Бот уже следит за %d номерами — больше портал не потянет' % MAX_WATCH_ALL
         e = S.d['watch'].setdefault(wkey(region, sym), {'region': region, 'sym': sym, 'chats': [], 'rem': {}, 'next': 0})
         if cid not in e['chats']:
             e['chats'].append(cid)
         refresh_entry(e, p, c)
         e['next'] = time.time() + delay_for(e, now())
-    return True
+    return ''
 
 
 def drop_watch(cid, region, sym):
@@ -726,7 +804,7 @@ def check_watch(key):
             return
         e['busy'] = False
         if not p['ok']:
-            e['next'] = time.time() + IDLE
+            e['next'] = time.time() + IDLE * stretch()
             return
         c = card.build(p, t)
         new = card.snapshot(p, c)
@@ -753,8 +831,9 @@ def mkey(region, digits, series):
 def mask_delay(t):
     secs = t.hour * 3600 + t.minute * 60 + t.second
     if secs < 360:                       # 00:00–00:06 — номера выходят в полночь
-        return 40
-    return min(MASK_IDLE, 86400 - secs + 8)
+        with S.lock:
+            return max(40, len(S.d['masks']) / NIGHT_MASK_RATE)
+    return min(MASK_IDLE * stretch(), 86400 - secs + 8)
 
 
 def check_mask(key):
@@ -895,10 +974,15 @@ def watcher():
     # и ждать за масками не должны. Проверка маски — один запрос, 0,4 с с машины; если портал в полночь тормозит,
     # два потока не дадут маскам занять больше половины из четырёх запросов в секунду.
     mask_pool = ThreadPoolExecutor(2)
+    # Горячие проверки — в своём пуле: в общем они ждали бы за обычными, которые стоят в очереди к порталу последними.
+    # Четыре потока — это 8 номеров раз в 2 с, весь портал.
+    hot_pool = ThreadPoolExecutor(4)
+    srs.set_prio(srs.BACK)      # всё, что цикл делает сам и отдаёт в пулы через carry, — фон
 
-    def run(fn, key):
+    def run(fn, key, p=srs.BACK):
         try:
-            fn(key)
+            with srs.priority(p):
+                fn(key)
         except Exception:
             log('watcher', key, traceback.format_exc())
             with S.lock:
@@ -920,7 +1004,8 @@ def watcher():
                     notes += remind(e, t)
                     if not e.get('busy') and ts >= e.get('next', 0):
                         e['busy'] = True
-                        pool.submit(run, check_watch, key)
+                        p = watch_prio(e, t)
+                        (hot_pool if p == srs.HOT else pool).submit(run, check_watch, key, p)
                 for key, e in list(S.d['masks'].items()):
                     if not e.get('busy') and ts >= e.get('next', 0):
                         e['busy'] = True
@@ -928,10 +1013,10 @@ def watcher():
             for cid, text, kb in notes:
                 say(cid, text, kb)
             if srs.warm_due():
-                pool.submit(srs.warm)
+                pool.submit(srs.carry(srs.warm))
             if ts - (S.d.get('prices') or {}).get('at', 0) > PRICES_EVERY and not prices_busy[0]:
                 prices_busy[0] = True
-                pool.submit(lambda: (refresh_prices(), prices_busy.__setitem__(0, False)))
+                pool.submit(srs.carry(lambda: (refresh_prices(), prices_busy.__setitem__(0, False))))
             if ts - saved > 5:
                 S.save()
                 saved = ts
@@ -1062,6 +1147,10 @@ def cmd_sub(cid, arg):
     with S.lock:
         if sum(1 for e in S.d['masks'].values() if cid in e['chats']) >= MAX_MASKS and key not in S.d['masks']:
             return say(cid, 'Масок уже %d — убери лишние в /list.' % MAX_MASKS)
+        if key not in S.d['masks'] and len(S.d['masks']) >= MAX_MASKS_ALL:
+            log('FULL masks', len(S.d['masks']))
+            return say(cid, 'Бот уже проверяет %d масок — больше портал не потянет. Можно подписаться на маску, '
+                            'которую уже кто-то проверяет, или следить за отдельными номерами.' % MAX_MASKS_ALL)
     try:
         cur = srs.fetch_free(*m)
     except Exception as ex:
@@ -1102,6 +1191,8 @@ def cmd_sub(cid, arg):
 
 LISTS = {}          # (регион, три буквы или три цифры) -> (когда собран, страницы текста)
 LIST_TTL = 600
+LIST_BUSY = {}      # (регион, ключ) -> Event, пока список собирается: двое попросили разом — портал читаем один раз
+LIST_LOCK = threading.Lock()
 SERIES_IN = re.compile(r'(?:(0?[1-9])[\s\-_]*)?(?:KG[\s\-]*)?([A-Z]{3})')
 DIGITS_IN = re.compile(r'(?:(0?[1-9])(?:[\s\-_]*KG[\s\-_]*|[\s\-_]+))?(\d{3})')     # «01777» не берём: двусмысленно
 LIST_KEY = r'[A-Z]{3}\*?|\d{3}'      # VVY* — все перестановки букв VVY одним списком
@@ -1174,19 +1265,38 @@ def send_list(cid, region, key, fresh=False, page=0, mid=None):
             show(cid, mid, wait)
         else:
             mid = (say(cid, wait).get('result') or {}).get('message_id')
-        try:
-            t, t0 = now(), time.time()
-            data = (series.collect_perms(region, key[:3], t, auction_digits()) if perm else
-                    series.collect(region, key, t, auction_digits()) if key.isalpha() else
-                    series.collect_digits(region, key, t))
-            hit = (time.time(), paginate(series.fmt(region, key, data, t)))
-            log('LIST', region, key, '%.1f с, страниц %d' % (time.time() - t0, len(hit[1])))
-        except Exception as e:
-            log('list', region, key, e)
-            return show(cid, mid, fail_text())
-        if len(LISTS) >= 300:
-            LISTS.pop(min(LISTS, key=lambda k: LISTS[k][0]))
-        LISTS[(region, key)] = hit
+        t0 = time.time()
+        with LIST_LOCK:
+            ev = LIST_BUSY.get((region, key))
+            mine = ev is None
+            if mine:
+                ev = LIST_BUSY[(region, key)] = threading.Event()
+                ev.t0 = t0
+        if not mine:
+            # тот же список уже собирает другой запрос — ждём его, а не читаем портал второй раз
+            ev.wait(600)
+            hit = LISTS.get((region, key))
+            if not hit or hit[0] < ev.t0:
+                return show(cid, mid, fail_text())
+            log('LIST', region, key, 'ждал готовый %.1f с' % (time.time() - t0))
+        else:
+            try:
+                t = now()
+                data = (series.collect_perms(region, key[:3], t, auction_digits()) if perm else
+                        series.collect(region, key, t, auction_digits()) if key.isalpha() else
+                        series.collect_digits(region, key, t))
+                hit = (time.time(), paginate(series.fmt(region, key, data, t)))
+                log('LIST', region, key, '%.1f с, страниц %d' % (time.time() - t0, len(hit[1])))
+                if len(LISTS) >= 300:
+                    LISTS.pop(min(LISTS, key=lambda k: LISTS[k][0]))
+                LISTS[(region, key)] = hit
+            except Exception as e:
+                log('list', region, key, e)
+                return show(cid, mid, fail_text())
+            finally:
+                with LIST_LOCK:
+                    LIST_BUSY.pop((region, key), None)
+                ev.set()
     pages = hit[1]
     page = max(0, min(page, len(pages) - 1))
     show(cid, mid, pages[page], list_kb(region, key, page, len(pages)))
@@ -1255,6 +1365,7 @@ def nice_free(cid, region, mid=None, fresh=False):
 HALF_FILE = os.path.join(DATA, 'half.json')
 HALF = {}           # регион -> {номер: {'price', 'start', 'half'}}: страницы номеров за 80% читаются один раз
 HALF_LOCK = threading.Lock()
+HALF_READ = threading.Lock()
 HALF_JOB = {}       # регион -> True, пока фоновый поток дочитывает страницы
 HALF_NOW = 40       # столько страниц читаем сразу, пока человек ждёт; остальные — в фоне, по одной в HALF_GAP секунд
 HALF_GAP = 3
@@ -1270,6 +1381,7 @@ def half_save():
 
 def half_bg(region, syms, cand):
     """Дочитать страницы кандидатов в фоне — медленно, чтобы не нагружать портал. Портал лёг — бросаем."""
+    srs.set_prio(srs.BACK)
     try:
         for i, sym in enumerate(syms):
             if quiet():
@@ -1296,36 +1408,40 @@ def send_half(cid, region, page, mid, at, free):
     читаем сразу (до HALF_NOW), остальные — в фоне."""
     starts = (S.d.get('prices') or {}).get('start') or series.AUCTION_START
     cand = chance.half_candidates(free, starts)
-    with HALF_LOCK:
-        if not HALF and os.path.exists(HALF_FILE):
-            try:
-                with open(HALF_FILE, encoding='utf-8') as f:
-                    HALF.update(json.load(f))
-            except (OSError, ValueError):
-                pass
-        cache = HALF.setdefault(region, {})
-        for sym, e in cache.items():    # подешевел на самом деле — в лог, когда ждали: по этим строкам сверим правило
-            if sym not in cand and e.get('start') and free.get(sym) == round(e['start'] * 0.5):
-                log('HALF уценка', region, sym, 'ждали', (e.get('half') or '?')[:10])
-        need = chance.half_need(cand, cache)
-    first, rest = need[:HALF_NOW], need[HALF_NOW:]
-    if first:
-        t0 = time.time()
-        wait = '📉 Читаю страницы %d номеров со скидкой, это до минуты…' % len(first)
-        if mid:
-            show(cid, mid, wait)
-        else:
-            mid = (say(cid, wait).get('result') or {}).get('message_id')
-        pages = series._pages(region, first, 2)
+    # двое попросили разом — страницы читает первый, второй берёт их из памяти
+    with HALF_READ:
         with HALF_LOCK:
-            for sym, p in zip(first, pages):
-                if p and p.get('ok'):
-                    cache[sym] = chance.half_note(p, cand[sym])
-            half_save()
-        log('HALF', region, 'кандидатов %d, прочитано %d, в фон %d, %.1f с' % (len(cand), len(first), len(rest), time.time() - t0))
-    if rest and not HALF_JOB.get(region):
-        HALF_JOB[region] = True
-        threading.Thread(target=half_bg, args=(region, rest, cand), daemon=True).start()
+            if not HALF and os.path.exists(HALF_FILE):
+                try:
+                    with open(HALF_FILE, encoding='utf-8') as f:
+                        HALF.update(json.load(f))
+                except (OSError, ValueError):
+                    pass
+            cache = HALF.setdefault(region, {})
+            # подешевел на самом деле — в лог, когда ждали: по этим строкам сверим правило
+            for sym, e in cache.items():
+                if sym not in cand and e.get('start') and free.get(sym) == round(e['start'] * 0.5):
+                    log('HALF уценка', region, sym, 'ждали', (e.get('half') or '?')[:10])
+            need = chance.half_need(cand, cache)
+        first, rest = need[:HALF_NOW], need[HALF_NOW:]
+        if first:
+            t0 = time.time()
+            wait = '📉 Читаю страницы %d номеров со скидкой, это до минуты…' % len(first)
+            if mid:
+                show(cid, mid, wait)
+            else:
+                mid = (say(cid, wait).get('result') or {}).get('message_id')
+            pages = series._pages(region, first, 2)
+            with HALF_LOCK:
+                for sym, p in zip(first, pages):
+                    if p and p.get('ok'):
+                        cache[sym] = chance.half_note(p, cand[sym])
+                half_save()
+            log('HALF', region, 'кандидатов %d, прочитано %d, в фон %d, %.1f с'
+                % (len(cand), len(first), len(rest), time.time() - t0))
+        if rest and not HALF_JOB.get(region):
+            HALF_JOB[region] = True
+            threading.Thread(target=half_bg, args=(region, rest, cand), daemon=True).start()
     with HALF_LOCK:
         items = chance.half_items(cache, now())
         left = sum(1 for s in cand if s not in cache)
@@ -1390,7 +1506,7 @@ def cmd_all(cid, arg):
             return None
 
     with ThreadPoolExecutor(3) as ex:
-        pages = list(ex.map(one, regions))
+        pages = list(ex.map(srs.carry(one), regions))
     if not any(pages):
         return say(cid, fail_text())
     t, lines = now(), []
@@ -1592,7 +1708,7 @@ def soon_tick(t, pool):
                     if sent.get('night|' + r) != today and (night.get(r) or {}).get('date') == today), None)
     if job:
         SOON_JOB['busy'] = True
-        pool.submit(soon_job, *job)
+        pool.submit(srs.carry(soon_job), *job)
 
 
 def send_nice_soon(cid, region, page, mid):
@@ -1625,6 +1741,8 @@ def on_message(m):
     text = (m.get('text') or '').strip()
     if not text:
         return
+    if banned(cid):
+        return log('BANNED', cid, '|', ' '.join(text.split())[:100])
     note(cid, m.get('from') or m['chat'], text=text)
     region = region_of(cid)
     cmd, _, arg = text.partition(' ')
@@ -1633,6 +1751,8 @@ def on_message(m):
         return send_name(cid, region, text)
     if cmd == '/stats' and cid == ADMIN:
         return cmd_stats(cid)
+    if cmd in ('/ban', '/unban') and cid == ADMIN:
+        return cmd_ban(cid, arg, cmd == '/ban')
     if cmd.startswith('/') and cmd not in ('/start', '/help', '/list', '/sub', '/mode', '/region', '/blat', '/soon', '/name',
                                            '/bron', '/half', '/all'):
         # быстрый доступ: /777EEF и /02_777EEF — карточка, /EEF и /02_EEF — вся серия, /777 и /02_777 — все с цифрами
@@ -1699,6 +1819,8 @@ def on_callback(q):
     mid = q['message']['message_id']
     act, _, rest = (q.get('data') or '').partition('|')
     done = lambda text='': tg('answerCallbackQuery', {'callback_query_id': q['id'], 'text': text})
+    if banned(cid):
+        return log('BANNED', cid, '| кнопка', q.get('data') or '')
     note(cid, q.get('from') or {}, button=q.get('data') or '')
     if act == 'x':
         with S.lock:
@@ -1770,8 +1892,9 @@ def on_callback(q):
         c = card.build(p, now())
         if c['state'] in ('sold', 'unknown'):
             return done('За этим номером следить незачем')
-        if not add_watch(cid, region, sym, p, c):
-            return done('Уже %d номеров — убери лишние в /list' % MAX_WATCH)
+        err = add_watch(cid, region, sym, p, c)
+        if err:
+            return done(err)
         done('Слежу')
         tg('editMessageReplyMarkup', {'chat_id': cid, 'message_id': mid, 'reply_markup': {'inline_keyboard': keyboard(c, cid)}})
         return say(cid, watch_note(c))
@@ -1818,7 +1941,9 @@ def main():
         {'command': 'mode', 'description': 'Виджет или картинка'},
         {'command': 'help', 'description': 'Как пользоваться'}]})
     threading.Thread(target=watcher, daemon=True).start()
-    pool = ThreadPoolExecutor(4)
+    # Восемь обработчиков: пока четверо ждут длинные списки, остальным листание из памяти и карточки не ждут
+    # в очереди. Портал от этого чаще не спрашивается — его держит очередь srs._throttle.
+    pool = ThreadPoolExecutor(8)
 
     def handle(u):
         try:
