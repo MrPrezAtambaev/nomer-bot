@@ -206,8 +206,8 @@ assert pages[1].split('\n')[1].startswith('… 🟢') and sum(p.count('/123') fo
 assert [len(k) for k in bot.list_kb('01', '123', 1, 3)] == [2, 2] and [len(k) for k in bot.list_kb('01', '123', 0, 1)] == [2]
 
 # разбор ввода и быстрый доступ через «/»
-series.collect = lambda region, ser, now, digits=None: (calls.append(('series', region, ser)) or {'msg': 'stub'})
-series.collect_digits = lambda region, digits, now: (calls.append(('digits', region, digits)) or series._blank({}))
+series.collect = lambda region, ser, now, digits=None, **k: (calls.append(('series', region, ser)) or {'msg': 'stub'})
+series.collect_digits = lambda region, digits, now, **k: (calls.append(('digits', region, digits)) or series._blank({}))
 for text, want in [('/777LVS', ('plate', '01', '777LVS')), ('/02_001ABC', ('plate', '02', '001ABC')),
                    ('01 KG 777 LVS', ('plate', '01', '777LVS')), ('/EEF', ('series', '01', 'EEF')),
                    ('/02_eeg', ('series', '02', 'EEG')), ('EEH', ('series', '01', 'EEH')), ('02 eek', ('series', '02', 'EEK')),
@@ -375,7 +375,9 @@ assert len(bot.name_breaks('01 KG')) == 1 and 'больше 7' in bot.name_break
 texts()
 msg('/name naryn')
 assert last['sendPhoto']['caption'].startswith('<b>Именной номер NARYN</b> · регион 01'), last['sendPhoto']
-assert 'reply_markup' not in last['sendPhoto']                       # нет буквы O и вариантов — кнопок нет
+assert last['sendPhoto']['reply_markup']['inline_keyboard'] == [[{'text': '📎 Файлом, без сжатия', 'callback_data': 'N|01|0|NARYN'}]]
+cb('N|01|0|NARYN')                                    # файлом: документ PNG шире фото, Telegram его не сжимает
+assert last['sendDocument']['caption'].startswith('<b>NARYN</b> · регион 01') and 'без сжатия' in last['sendDocument']['caption']
 msg('/name 01 kg')                                    # «01 KG» — тоже имя: рисуем и говорим, что так не дадут
 t = texts()[-1]
 assert 'Именной номер 01 KG</b> · регион 01' in t and 'такой не дадут' in t and 'две латинские буквы' in t, t
@@ -400,7 +402,7 @@ t = texts()[-1]
 assert 'Уже продан' not in t and 'не дадут' not in t and '63-23-63' in t and len(last['sendPhoto']['caption']) < 1024, t
 msg('/name Жаныл')
 assert 'Именной номер ZHANYL</b> (из «Жаныл»)' in texts()[-1]
-assert last['sendPhoto']['reply_markup']['inline_keyboard'] == [[{'text': '🔁 JANYL', 'callback_data': 'v|01|JANYL'}]]
+assert last['sendPhoto']['reply_markup']['inline_keyboard'][0] == [{'text': '🔁 JANYL', 'callback_data': 'v|01|JANYL'}]
 cb('v|01|JANYL')                                      # вариант — новым сообщением, не правкой
 assert 'Именной номер JANYL</b> · регион 01' in texts()[-1] and last['sendPhoto']['chat_id'] == CID
 msg('/name lexus')
@@ -611,7 +613,16 @@ srs.fetch_plate = all_plate
 bot.PAGES.clear()
 msg('02 777 KYH')
 assert 'Свободен' in texts()[-1]
-assert last['sendPhoto']['reply_markup']['inline_keyboard'][-1] == [{'text': '🗺 Во всех регионах', 'callback_data': 'a|02|777KYH'}]
+kb = last['sendPhoto']['reply_markup']['inline_keyboard']
+assert kb[-2] == [{'text': '🗺 Во всех регионах', 'callback_data': 'a|02|777KYH'},
+                  {'text': '🔍 Похожие свободные', 'callback_data': 'h|02|777KYH'}], kb
+# «Поделиться» — ссылка Telegram: другу текст и ссылка на бота, которая сразу открывает карточку
+import urllib.parse  # noqa: E402
+share = urllib.parse.parse_qs(urllib.parse.urlsplit(kb[-1][0]['url']).query)
+assert kb[-1][0]['text'] == '📤 Поделиться' and kb[-1][0]['url'].startswith('https://t.me/share/url?'), kb[-1]
+assert share['url'] == ['https://t.me/akyl_nomer_bot?start=02_777KYH'] and share['text'][0].startswith('02 KG 777 KYH — Свободен')
+# красота — в подписи карточки
+assert '✨ Красота 10/10 — КҮН, солнце · тройка' in last['sendPhoto']['caption'], last['sendPhoto']['caption']
 cb('w|02|777KYH')
 texts()
 NOW[0] = dt.datetime(2026, 12, 8, 15, 40)
@@ -1084,7 +1095,7 @@ bot.LISTS.pop(('01', '555'), None)
 reads, gate = [], threading.Event()
 
 
-def slow(region, digits, t):
+def slow(region, digits, t, on_free=None):
     reads.append(digits)
     gate.wait(2)
     return series_real._blank({'555ABC': 9000})
@@ -1133,5 +1144,86 @@ assert 'разблокирован' in texts()[0] and not bot.banned(BAD)
 bot.on_message({'chat': {'id': BAD}, 'text': '/help'})
 assert 'Номера' in texts()[0]
 del bot.S.d['watch']['01-124ABC']
+
+# ---------- 12.12.2026: похожие, подбор, свободные сразу, сводка владельцу, копия, ссылка «Поделиться» ----------
+FREE = {('', 'SGL'): {'012SGL': 12000, '777SGL': 49600}, ('004', ''): {'004GUL': 8000, '004ABC': 8000, '004SGL': 8000},
+        ('703', ''): {'703TIM': 9000, '703ABC': 9000}, ('', 'TIM'): {'703TIM': 9000, '111TIM': 24000}}
+srs.fetch_free = lambda r, d='', s='', status='notSold': dict(FREE.get((d, s), {}))
+texts()
+cb('h|01|004SGL')
+t = texts()[-1]
+assert 'Похожие на 01 KG 004 SGL' in t and 'Те же буквы SGL</b> — 2' in t and 'Те же цифры 004</b> — 2' in t, t
+assert t.index('/777SGL') < t.index('/012SGL') and '/004SGL ' not in t, t     # красивые выше, сам — нет
+assert '/777SGL — 49 600 · тройка' in t and '/004GUL — 8 000 · гүл, цветок\n' in t, t     # подпись — о том, что разное
+
+# подбор: цифры из даты, буквы из имени, сверху — где совпало всё
+assert bot.pick_digits('07.03.1995')[0] == ['703', '073', '070', '995', '199']
+assert bot.pick_digits('17.11.90')[0] == ['171', '711', '990', '199'] and bot.pick_digits('Айбек 777')[0] == ['777']
+assert bot.pick_letters('Тимур') == ['TIM', 'TMR', 'TUR'] and bot.pick_letters('Тимур Асанов') == ['TIM', 'TMR', 'TUR', 'TAS']
+assert bot.pick_letters('Жаныл') == ['ZHA', 'ZHN', 'ZYL'] and bot.pick_letters('') == []
+msg('/pick')
+assert 'Подберу свободные номера' in texts()[-1]
+msg('/pick Тимур 7.03')
+t = texts()[-1]
+assert 'Подбор</b> для «Тимур 7.03» · 01' in t and 'Совпало всё</b>: /703TIM — 9 000' in t, t
+assert '/703 — 2: ' in t and '\n073 — свободных нет' in t and '/TIM — 2: ' in t and '\nTMR — свободных нет' in t, t
+
+# серия: свободные приходят первыми — сообщение показывает их, потом то же сообщение дописывается
+def collect_early(region, ser, now, digits=None, on_free=None, **k):
+    on_free(series_real.partial({'012' + ser: 12000}))
+    return dict(series_real._blank({'012' + ser: 12000}), idle=[{'d': '777', 'start': 62000}])
+
+
+real_collect, bot.series.collect = bot.series.collect, collect_early
+bot.LISTS.pop(('01', 'QQQ'), None)
+sent.clear()
+msg('QQQ')
+bot.series.collect = real_collect
+edits = [p for m, p in sent if m == 'editMessageText']
+assert len(edits) == 2 and '/012QQQ' in edits[0] and 'дочитываю' in edits[0] and 'торги ещё не начались' in edits[1], sent
+assert 'дочитываю' not in edits[1]
+texts()
+
+# новый чат: владельцу — сразу; вечером — сводка за сутки; по воскресеньям — копия состояния файлом
+bot.ADMIN = 500
+bot.S.d['day'] = None
+bot.on_message({'chat': {'id': 4242}, 'from': {'first_name': 'Новичок', 'username': 'nov'}, 'text': '/start'})
+assert any('Новый чат</b>: Новичок @nov · <code>4242</code>' in x and 'Начал с: <code>/start</code>' in x
+           for x in texts()), sent
+bot.on_message({'chat': {'id': 4242}, 'text': '777KYH'})
+bot.on_message({'chat': {'id': 4242}, 'text': 'EEF'})
+assert not any('Новый чат' in x for x in texts())                               # второй раз — не новый
+assert [bot.kind(x) for x in ('/777KYH', '02 777 kyh', '/02_EEF', 'eef', '777', '/sub 777', 'привет', '/pick@bot x')] == \
+    ['номер', 'номер', 'серия', 'серия', 'цифры', '/sub', 'другое', '/pick']
+d = bot.S.d['day']
+assert d['msgs'] == 3 and d['new'] == {'4242': 'Новичок @nov'} and d['kinds'] == {'/start': 1, 'номер': 1, 'серия': 1}, d
+bot.bump('change', 2)
+bot.bump('err')
+pool = ThreadPoolExecutor(1)
+NOW[0] = dt.datetime(2026, 12, 13, 21, 59)                  # воскресенье, ещё рано
+bot.owner_tick(NOW[0], pool)
+assert 'owner_sent' not in bot.S.d
+NOW[0] = dt.datetime(2026, 12, 13, 22, 0)
+sent.clear()
+bot.owner_tick(NOW[0], pool)
+bot.owner_tick(NOW[0], pool)                                # второй раз за день — ничего
+pool.shutdown(wait=True)
+t = [p for m, p in sent if m == 'sendMessage']
+assert len(t) == 1 and 'Сводка за сутки' in t[0] and 'Новые — 1: Новичок @nov' in t[0] and 'номер 1' in t[0], t
+assert 'сообщений о переменах 2' in t[0] and 'Ошибок в боте: 1' in t[0], t[0]
+assert [m for m, _ in sent].count('sendDocument') == 1 and last['sendDocument']['chat_id'] == 500
+assert 'Копия состояния' in last['sendDocument']['caption'] and bot.S.d['day'] is None
+sent.clear()
+bot.on_message({'chat': {'id': 500}, 'text': '/backup'})
+assert [m for m, _ in sent] == ['sendDocument'], sent
+bot.on_message({'chat': {'id': 4242}, 'text': '/backup'})       # не владельцу — справка, без файла
+assert 'sendDocument' not in [m for m, _ in sent[1:]]
+texts()
+
+# ссылка «Поделиться»: /start 01_777KYH — сразу карточка
+srs.fetch_plate = all_plate
+bot.on_message({'chat': {'id': 4242}, 'text': '/start 02_777KYH'})
+assert last['sendPhoto']['caption'].startswith('<b>02 KG 777 KYH</b>') and not any('Номера</b> — госномера' in x for x in texts())
+bot.ADMIN = CID
 
 print('OK: все сценарии прошли')

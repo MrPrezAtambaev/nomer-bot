@@ -85,13 +85,22 @@ def _sort(pages, now, out, part):
             out['none'] += 1
 
 
-def collect(region, series, now, digits=None, part=lambda sym: sym[:3]):
-    """Собрать серию: список свободных + страницы аукционных цифр. -> dict с группами или {'msg': ...}."""
+def partial(free):
+    """Свободные уже есть, аукционные ещё читаются: fmt покажет свободные и строку «дочитываю»."""
+    return dict(_blank(free), partial=True)
+
+
+def collect(region, series, now, digits=None, part=lambda sym: sym[:3], on_free=None):
+    """Собрать серию: список свободных + страницы аукционных цифр. -> dict с группами или {'msg': ...}.
+    on_free(partial(...)) — зовём, как только пришли свободные: человеку их можно показать сразу, а 38 страниц
+    аукционных цифр — ещё секунд десять."""
     digits = digits or AUCTION_DIGITS
     probe = srs.fetch_plate(region, digits[0] + series, timeout=15, tries=2)
     if not probe['ok']:
         return {'msg': probe['msg']}
     free = srs.fetch_free(region, '', series)
+    if on_free:
+        on_free(partial(free))
     todo = [d + series for d in digits[1:] if d + series not in free]
     out = _blank(free)
     _sort(([probe] if digits[0] + series not in free else []) + _pages(region, todo), now, out, part)
@@ -125,21 +134,25 @@ def collect_perms(region, letters, now, digits=None):
     return out
 
 
-def collect_digits(region, digits, now):
+def collect_digits(region, digits, now, on_free=None):
     """Собрать все номера с одними цифрами. -> dict с теми же группами, что у серии.
 
     Перебрать 17 тысяч серий нельзя, поэтому источник — списки портала: свободные, забронированные и назначенные
     торги. Страницы открываем только тем, чьи торги сорвались за последние дни: это номера между торгами
     и те, что вот-вот выйдут без аукциона. Аукционных номеров, по которым торгов ещё не было, в списках нет.
     """
-    with ThreadPoolExecutor(2) as ex:
+    with ThreadPoolExecutor(3) as ex:
         # свободные и забронированные — в одном потоке: это одна сессия портала, второй список стоит один запрос
         f_sale = ex.submit(srs.carry(lambda: (srs.fetch_free(region, digits),
                                               srs.fetch_free(region, digits, '', 'booked'))))
         f_fail = ex.submit(srs.carry(srs.fetch_auctions), region, digits, '', srs.AUC_FAILED,
                            now - dt.timedelta(days=RECENT))
-        plan = {a['sym']: a for a in srs.fetch_auctions(region, digits)}
-        (free, booked), failed = f_sale.result(), f_fail.result()
+        f_plan = ex.submit(srs.carry(srs.fetch_auctions), region, digits)
+        free, booked = f_sale.result()
+        if on_free:             # свободные — за секунду-две, назначенные торги у 777 — до полуминуты
+            on_free(partial(free))
+        plan = {a['sym']: a for a in f_plan.result()}
+        failed = f_fail.result()
     out = _blank(free)
     todo = sorted(set(booked) | {a['sym'] for a in failed} - set(plan) - set(free))
     pages = _pages(region, todo)
@@ -188,6 +201,11 @@ def fmt(region, key, data, now):
         g = _by(free.items(), lambda kv: kv[1])
         for price in sorted(g, reverse=True):
             out += row(price, [part(sym) for sym, _ in g[price]])
+    if data.get('partial'):
+        out.append('%s\n⏳ <i>Номера на торгах и между торгами — дочитываю, это ещё %s…</i>' % (
+            '' if free else '\nСвободных без аукциона нет.',
+            'до минуты' if by_digits else '10–15 секунд'))
+        return '\n'.join(out)
     if auc:
         out.append('\n🔨 <b>На аукционе — %d</b>, старт в сомах' % len(auc))
         far = now.date() + dt.timedelta(days=NEAR) if by_digits else dt.date.max

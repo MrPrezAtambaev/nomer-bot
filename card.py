@@ -203,6 +203,8 @@ def caption(c, extra=None):
     e = html.escape
     out = ['<b>%s</b> · %s' % (e(c['title']), e(c['place'])), '%s %s' % (EMOJI[c['tone']], e(c['head']))]
     out += [e(x) for x in c['sub']]
+    if (c.get('beauty') or (0,))[0]:        # оценка из nice.beauty — ставит бот перед отправкой
+        out.append('✨ Красота %d/10%s' % (c['beauty'][0], ' — ' + e(c['beauty'][1]) if c['beauty'][1] else ''))
     if c['warn']:
         out.append('⚠️ ' + e(c['warn']))
     if c['rows']:

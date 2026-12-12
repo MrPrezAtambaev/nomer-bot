@@ -232,13 +232,14 @@ def plate(region, sym, width, name=None, o0=False):
     return im.resize((round(width), round(width * 112 / 520)), Image.LANCZOS)
 
 
-def name_png(region, name, o0=False):
-    """Именной номер отдельной картинкой: знак на белом поле. -> bytes PNG или None без Pillow."""
+def name_png(region, name, o0=False, width=900):
+    """Именной номер отдельной картинкой: знак на белом поле. -> bytes PNG или None без Pillow. width — ширина
+    картинки: 900 — для фото в чате, 2000 — файлом без сжатия (печать, аватарка)."""
     try:
         from PIL import Image
     except ImportError:
         return None
-    W, P = 900, 40
+    W, P = width, round(width * 40 / 900)
     pl = plate(region, '', W - 2 * P, name=name, o0=o0)
     im = Image.new('RGB', (W, pl.size[1] + 2 * P), '#ffffff')
     im.paste(pl, (P, P))

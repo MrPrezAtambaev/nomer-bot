@@ -132,6 +132,13 @@ def rate(sym):
     return dn + ds + (18 if mirror else 0), ' · '.join(note)
 
 
+def beauty(sym):
+    """Красота номера по десятибалльной шкале для карточки. -> (балл 0–10, подпись). 160 очков и выше — 10: это
+    777 с кыргызским словом, тройка с тремя одинаковыми буквами; одни сильные цифры (777) — 6, слово — 4."""
+    score, note = rate(sym)
+    return (min(10, max(1, round(score / 16))) if score else 0), note
+
+
 def fits(cat, sym, price):
     n, s = sym[:3], sym[3:]
     if cat == 'num':

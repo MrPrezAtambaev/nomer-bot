@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 import uuid
 import zoneinfo
@@ -50,6 +51,10 @@ MASK_IDLE = 900     # обычная проверка маски, сек
 BG_RATE, NIGHT_MASK_RATE = 1.0, 1.5
 MAX_WATCH_ALL, MAX_MASKS_ALL = 1000, 1000
 DOWN_ALERT = 600    # портал молчит дольше — пишем владельцу (и ещё раз, когда оживёт)
+OWNER_AT = (22, 0)  # сводка владельцу за сутки; по воскресеньям (BACKUP_DAY) следом — копия state.json файлом
+BACKUP_DAY = 6
+BOT_USER = ['akyl_nomer_bot']       # имя бота — для ссылки «Поделиться»; при запуске берём из getMe
+STARTED = ['—']                     # когда запущен — для сводки владельцу
 
 
 def now():
@@ -253,6 +258,7 @@ def note(cid, user, text=None, button=None):
     srs.touch()
     with S.lock:
         S.d.setdefault('since', now().strftime('%d.%m.%Y %H:%M'))
+        new = str(cid) not in S.d['chats']
         ch = S.chat(cid)
         ch['name'], ch['last'] = who(user), now().strftime('%d.%m.%Y %H:%M')
         if text is None:
@@ -262,7 +268,55 @@ def note(cid, user, text=None, button=None):
             ch['q'] = (ch.get('q') or [])[1 - KEEP:] + [[ch['last'][:5] + ch['last'][10:], text[:60]]]
         S.touch()
         name = ch['name']
+        day = day_stats()
+        day['chats'][str(cid)] = name
+        if text is None:
+            day['btn'] += 1
+        else:
+            day['msgs'] += 1
+            k = kind(text)
+            day['kinds'][k] = day['kinds'].get(k, 0) + 1
+        if new:
+            day['new'][str(cid)] = name
     log('IN', cid, name, '|', ' '.join(text.split())[:200] if text is not None else 'кнопка %s' % button)
+    if new and cid != ADMIN:
+        say(ADMIN, '👋 <b>Новый чат</b>: %s · <code>%s</code>\nНачал с: <code>%s</code>'
+            % (html.escape(name), cid, html.escape(' '.join((text or 'кнопки %s' % button).split())[:100])))
+
+
+# То, что люди присылают, — по видам: для сводки владельцу. Команды — как есть, остальное — номер, серия, цифры.
+CMDS = ('/start', '/help', '/list', '/sub', '/mode', '/region', '/blat', '/soon', '/name', '/bron', '/half', '/all',
+        '/pick')
+
+
+def kind(text):
+    first = (text.split() or [''])[0].split('@')[0].lower()
+    if first in CMDS or first in ('/stats', '/ban', '/unban', '/backup'):
+        return first
+    q = re.sub(r'^0?[1-9][\s_\-]+', '', norm(text[1:] if first.startswith('/') else text).strip())
+    if PLATE.search(q):
+        return 'номер'
+    if re.fullmatch(r'(?:KG\s*)?[A-Z]{3}\*?', q):
+        return 'серия'
+    if re.fullmatch(r'\d{3}', q):
+        return 'цифры'
+    return 'другое'
+
+
+def day_stats():
+    """Счётчики с прошлой сводки владельцу. Зовётся под S.lock."""
+    d = S.d.get('day')
+    if not d:
+        d = S.d['day'] = {'from': now().strftime('%d.%m %H:%M'), 'msgs': 0, 'btn': 0, 'chats': {}, 'new': {},
+                          'kinds': {}, 'change': 0, 'mask': 0, 'down': 0, 'err': 0}
+    return d
+
+
+def bump(k, n=1):
+    with S.lock:
+        d = day_stats()
+        d[k] = d.get(k, 0) + n
+        S.touch()
 
 
 STATS_MAX = 60      # столько чатов показывает /stats — самые разговорчивые; это 5–6 сообщений
@@ -298,6 +352,77 @@ def cmd_stats(cid):
         msgs[-1] += ('\n\n' if msgs[-1] else '') + b
     for text in msgs:
         say(cid, text)
+
+
+# ---------- владельцу: сводка за сутки и копия состояния ----------
+
+def owner_digest():
+    """Сводка за сутки владельцу (в OWNER_AT): кто писал, что спрашивал, слежение, сбои. Счётчики — с прошлой сводки."""
+    with S.lock:
+        d = dict(day_stats())
+        S.d['day'] = None
+        S.touch()
+        nw, nm, total = len(S.d['watch']), len(S.d['masks']), len(S.d['chats'])
+        wc = len({c for x in S.d['watch'].values() for c in x['chats']})
+        mc = len({c for x in S.d['masks'].values() for c in x['chats']})
+    e = html.escape
+
+    def names(m):
+        v = list(m.values())
+        return ', '.join(e(x) for x in v[:12]) + (' и ещё %d' % (len(v) - 12) if len(v) > 12 else '')
+    kinds = sorted(d['kinds'].items(), key=lambda kv: -kv[1])
+    lines = ['📊 <b>Сводка за сутки</b> · с %s' % d['from']]
+    lines.append('Писали %d из %d чатов: %s' % (len(d['chats']), total, names(d['chats'])) if d['chats'] else
+                 'Никто не писал.')
+    if d['new']:
+        lines.append('🆕 Новые — %d: %s' % (len(d['new']), names(d['new'])))
+    lines.append('Сообщений %d, нажатий кнопок %d%s' % (d['msgs'], d['btn'], ' · ' + ', '.join(
+        '%s %d' % (k, v) for k, v in kinds[:8]) if kinds else ''))
+    lines.append('Слежение: %d номеров у %d чатов, %d масок у %d · сообщений о переменах %d, по маскам %d'
+                 % (nw, wc, nm, mc, d['change'], d['mask']))
+    since = down_since()
+    lines.append('Портал: %s%s' % ('не отвечал %d мин' % d['down'] if d['down'] else 'без сбоев',
+                                   ' · сейчас не отвечает с %s' % since if since else ''))
+    mb = rss_mb()
+    lines.append('Ошибок в боте: %d%s · работает с %s' % (d['err'], ' · память %d МБ' % mb if mb else '', STARTED[0]))
+    lines.append('Подробно — /stats')
+    say(ADMIN, '\n'.join(lines))
+
+
+def send_backup(cid):
+    """state.json файлом: подписки, маски, чаты. Диск машины умрёт — из этого файла бот поднимется как был."""
+    S.save(force=True)
+    with S.lock:
+        with open(STATE, 'rb') as f:
+            raw = f.read()
+        n = (len(S.d['chats']), len(S.d['watch']), len(S.d['masks']))
+    t = now()
+    cap = ('💾 <b>Копия состояния бота</b> на %s: чатов %d, номеров под слежением %d, масок %d.\n'
+           'Восстановить: остановить бота, положить файл в <code>/opt/nomer-bot/data/state.json</code> (владелец '
+           'nomerbot, права 600), запустить.' % ((t.strftime('%d.%m %H:%M'),) + n))
+    r = tg('sendDocument', {'chat_id': cid, 'caption': cap, 'parse_mode': 'HTML'},
+           files={'document': ('state-%s.json' % t.strftime('%Y-%m-%d'), raw, 'application/json')})
+    log('BACKUP', '%d КБ' % (len(raw) // 1024), 'ok' if r.get('ok') else r.get('description'))
+
+
+def owner_tick(t, pool):
+    """Раз в секунду из цикла слежения: в OWNER_AT — сводка владельцу, по воскресеньям следом копия состояния."""
+    today = t.date().isoformat()
+    if (t.hour, t.minute) < OWNER_AT or S.d.get('owner_sent') == today:
+        return
+    with S.lock:
+        S.d['owner_sent'] = today
+        S.touch()
+    pool.submit(srs.carry(owner_job), t.weekday() == BACKUP_DAY)
+
+
+def owner_job(backup):
+    try:
+        owner_digest()
+        if backup:
+            send_backup(ADMIN)
+    except Exception:
+        log('owner', traceback.format_exc())
 
 
 # ---------- блокировка чатов (/ban, /unban — только владельцу) ----------
@@ -495,8 +620,18 @@ def keyboard(c, cid):
     if c['auction_id']:
         row.append({'text': '🔨 Торги', 'url': '%s/auction.xhtml?id=%d' % (srs.BASE, c['auction_id'])})
     rows.append(row)
-    rows.append([{'text': '🗺 Во всех регионах', 'callback_data': 'a|%s|%s' % (region, sym)}])
+    rows.append([{'text': '🗺 Во всех регионах', 'callback_data': 'a|%s|%s' % (region, sym)},
+                 {'text': '🔍 Похожие свободные', 'callback_data': 'h|%s|%s' % (region, sym)}])
+    rows.append([{'text': '📤 Поделиться', 'url': share_url(c)}])
     return rows
+
+
+def share_url(c):
+    """Ссылка «Поделиться»: Telegram предложит выбрать чат, другу придёт текст и ссылка на бота, которая сразу
+    открывает карточку (t.me/бот?start=01_777KYH). Инлайн-режим для этого не нужен."""
+    link = 'https://t.me/%s?start=%s_%s' % (BOT_USER[0], c['region'], c['sym'])
+    text = '%s — %s' % (c['title'], c['head'])
+    return 'https://t.me/share/url?' + urllib.parse.urlencode({'url': link, 'text': text})
 
 
 PLATE_FONT_URL = srs.BASE + '/javax.faces.resource/EuroPlate.ttf.xhtml?ln=fonts'
@@ -589,6 +724,7 @@ def _send_card(cid, p, extra):
     sym = p['sym']
     t = now()
     c = card.build(p, t)
+    c['beauty'] = nice.beauty(sym)
     cap = card.caption(c, extra)
     kb = {'inline_keyboard': keyboard(c, cid)}
     if S.chat(cid).get('mode') != 'photo' and time.time() > WIDGET_OFF[0]:
@@ -646,7 +782,8 @@ def send_name(cid, region, raw, o0=False, mid=None):
     var = [{'text': '🔁 %s%s' % (v, ' ⛔' if v.replace(' ', '') in SOLD_NAMES else ''), 'callback_data': 'v|%s|%s' % (region, v)}
            for v in name_variants(raw, name)]
     rows += [var[i:i + 2] for i in range(0, len(var), 2)]
-    kb = {'inline_keyboard': rows} if rows else None
+    rows.append([{'text': '📎 Файлом, без сжатия', 'callback_data': 'N|%s|%d|%s' % (region, bool(o0), name)}])
+    kb = {'inline_keyboard': rows}
     img = render.name_png(region, name, o0=o0)
     if img:
         photo = {'photo': ('%s.png' % name.replace(' ', '_'), img, 'image/png')}
@@ -662,6 +799,21 @@ def send_name(cid, region, raw, o0=False, mid=None):
         if mid:
             return
     say(cid, cap)
+
+
+NAME_FILE_W = 2000      # ширина картинки файлом: Telegram её не сжимает — для печати и аватарки
+
+
+def send_name_file(cid, region, name, o0):
+    """Именной номер файлом (документом): Telegram не пережимает его в JPEG, края остаются чёткими."""
+    img = render.name_png(region, name, o0=o0, width=NAME_FILE_W)
+    if not img:
+        return say(cid, 'Картинку сейчас не нарисовать.')
+    cap = '<b>%s</b> · регион %s — %d px, без сжатия.' % (html.escape(name), region, NAME_FILE_W)
+    r = tg('sendDocument', {'chat_id': cid, 'parse_mode': 'HTML', 'caption': cap},
+           files={'document': ('%s_%s.png' % (region, name.replace(' ', '_')), img, 'image/png')})
+    if not r.get('ok'):
+        log('sendDocument', cid, r.get('description'))
 
 
 def cmd_name(cid, region, arg):
@@ -830,6 +982,8 @@ def check_watch(key):
         if sold:
             del S.d['watch'][key]
             S.touch()
+    if msgs:
+        bump('change', len(msgs))
     for loud, text in msgs:
         log('CHANGE', key, re.sub(r'<[^>]+>', '', text))
         for cid in chats:
@@ -891,6 +1045,7 @@ def check_mask(key):
         else:
             items = fresh
         if items:
+            bump('mask')
             say(cid, *mask_message(region, digits, series, items, cur, seen, cap))
 
 
@@ -944,6 +1099,7 @@ def portal_alert():
         mins = round((time.time() - DOWN['told']) / 60)
         DOWN['told'] = None
         took = '%d мин' % mins if mins < 120 else '%d ч %d мин' % divmod(mins, 60)
+        bump('down', mins)
         log('портал снова отвечает, молчал', took)
         say(ADMIN, '✅ Портал nomer.srs.kg снова отвечает. Не отвечал %s.' % took)
 
@@ -999,6 +1155,7 @@ def watcher():
                 fn(key)
         except Exception:
             log('watcher', key, traceback.format_exc())
+            bump('err')
             with S.lock:
                 e = S.d['watch'].get(key) or S.d['masks'].get(key)
                 if e:
@@ -1036,11 +1193,13 @@ def watcher():
                 saved = ts
             portal_alert()
             soon_tick(t, soon_pool)
+            owner_tick(t, pool)
             if ts - kept > 3600:
                 kept = ts
                 housekeeping()
         except Exception:
             log('watcher loop', traceback.format_exc())
+            bump('err')
         time.sleep(1)
 
 
@@ -1067,7 +1226,9 @@ HELP = (
     'а также красивые из тех, что скоро выйдут\n'
     '/half — какие номера скоро подешевеют вдвое (через 6 месяцев после выхода без аукциона)\n'
     '/bron — брони, которые могут сгореть: забронированные номера и до какого часа их должны оплатить\n'
-    '/all 777KYH — тот же номер во всех регионах (кнопка есть и под карточкой)\n'
+    '/pick Тимур 07.03.1995 — свободные номера с буквами из имени и цифрами из даты\n'
+    '/all 777KYH — тот же номер во всех регионах (кнопка есть и под карточкой); там же «Похожие свободные» — те же '
+    'буквы с другими цифрами и наоборот — и «Поделиться»\n'
     '/name LEXUS — как будет выглядеть именной номер, можно и кириллицей: <code>/name Нарын</code>\n'
     '/sub 777 — сообщать о любых свободных номерах без аукциона с цифрами 777. '
     'Ещё так: <code>/sub HAH</code>, <code>/sub 02 001</code>, <code>/sub 777 HAH</code>; с потолком цены — '
@@ -1296,9 +1457,16 @@ def send_list(cid, region, key, fresh=False, page=0, mid=None):
         else:
             try:
                 t = now()
+
+                def early(part):    # свободные пришли раньше аукционных — показываем их сразу, потом дописываем
+                    try:
+                        show(cid, mid, paginate(series.fmt(region, key, part, t))[0])
+                    except Exception as e:
+                        log('list early', region, key, e)
+                early = early if mid else None
                 data = (series.collect_perms(region, key[:3], t, auction_digits()) if perm else
-                        series.collect(region, key, t, auction_digits()) if key.isalpha() else
-                        series.collect_digits(region, key, t))
+                        series.collect(region, key, t, auction_digits(), on_free=early) if key.isalpha() else
+                        series.collect_digits(region, key, t, on_free=early))
                 hit = (time.time(), paginate(series.fmt(region, key, data, t)))
                 log('LIST', region, key, '%.1f с, страниц %d' % (time.time() - t0, len(hit[1])))
                 if len(LISTS) >= 300:
@@ -1501,6 +1669,145 @@ def cmd_bron(cid, region, page=0, mid=None, fresh=False):
                                                               if page + 1 < len(pages) else [])]
     kb = [r for r in kb if r] + [[{'text': '🔄 Обновить', 'callback_data': 'J|' + region}]]
     show(cid, mid, pages[page], kb)
+
+
+# ---------- похожие свободные (кнопка под карточкой) и подбор по дате или имени (/pick) ----------
+
+SIMILAR_MAX = 20    # номеров в группе «похожих»; остальные — ссылкой на весь список
+PICK_MAX = 6        # номеров на вариант в подборе
+
+
+def by_beauty(items):
+    """{sym: цена} -> [(sym, цена)]: от самых красивых, при равной красоте — дешевле. Запрещённые буквы — прочь."""
+    return sorted(((s, p) for s, p in items.items() if s[3:] not in nice.BLOCKED),
+                  key=lambda kv: (-nice.rate(kv[0])[0], kv[1], kv[0]))
+
+
+def cmd_similar(cid, region, sym):
+    """Похожие свободные: те же буквы с другими цифрами и те же цифры с другими буквами — два списка портала."""
+    digits, letters = sym[:3], sym[3:]
+    with ThreadPoolExecutor(2) as ex:
+        fl = ex.submit(srs.carry(srs.fetch_free), region, '', letters)
+        fd = ex.submit(srs.carry(srs.fetch_free), region, digits)
+        try:
+            by_l, by_d = fl.result(), fd.result()
+        except Exception as e:
+            log('similar', region, sym, e)
+            return say(cid, fail_text())
+
+    def block(title, items, key, note):    # note — чем хорош номер, кроме общего: у одних букв — цифры, и наоборот
+        rows = by_beauty({s: p for s, p in items.items() if s != sym})
+        if not rows:
+            return ['', '<b>%s</b> — свободных нет.' % title]
+        out = ['', '<b>%s</b> — %d:' % (title, len(rows))]
+        for s, p in rows[:SIMILAR_MAX]:
+            n = note(s)
+            out.append('%s — %s%s' % (card.pcmd(region, s), card.money(p), ' · ' + html.escape(n) if n else ''))
+        if len(rows) > SIMILAR_MAX:
+            out.append('… и ещё %d — все: %s' % (len(rows) - SIMILAR_MAX, card.scmd(region, key)))
+        return out
+    lines = ['🔍 <b>Похожие на %s KG %s %s</b> — свободны без аукциона, цена в сомах' % (region, digits, letters)]
+    lines += (block('Те же буквы %s' % letters, by_l, letters, lambda s: nice.digits(s[:3])[1]) +
+              block('Те же цифры %s' % digits, by_d, digits, lambda s: nice.letters(s[3:])[1]))
+    lines += ['', 'Нажми на номер — пришлю карточку.']
+    for page in paginate('\n'.join(lines)):
+        say(cid, page)
+
+
+DATE_IN = re.compile(r'(?<!\d)(\d{1,2})[./\-](\d{1,2})(?:[./\-](\d{4}|\d{2}))?(?!\d)')
+PICK_HELP = ('🎯 Подберу свободные номера по дате или имени:\n'
+             '<code>/pick 07.03.1995</code> — цифры 703, 073, 070, 995…\n'
+             '<code>/pick Тимур</code> — буквы TIM, TMR, TUR\n'
+             '<code>/pick Тимур 07.03</code> — и то и другое, а сверху — номера, где совпало всё\n'
+             '<code>/pick Айбек 777</code> — свои цифры тоже можно.\nИщу в регионе по умолчанию — сменить: /region.')
+
+
+def pick_digits(text):
+    """Дата -> цифры: 07.03.1995 -> 703, 073, 070, 995, 199; и любые три цифры отдельно.
+    -> (варианты, текст без даты и цифр)."""
+    out = []
+    add = lambda x: out.append(x) if len(x) == 3 and x != '000' and x not in out else None
+    m = DATE_IN.search(text)
+    if m and 1 <= int(m.group(1)) <= 31 and 1 <= int(m.group(2)) <= 12:
+        d, mo, y = int(m.group(1)), int(m.group(2)), m.group(3) or ''
+        if len(y) == 2:
+            y = ('19' if int(y) > now().year % 100 else '20') + y
+        dd, mm = '%02d' % d, '%02d' % mo
+        for x in (str(d) + mm, dd + str(mo), str(d) + str(mo), (dd + mm)[:3], (dd + mm)[1:], y[1:], y[:3]):
+            add(x)
+        text = text[:m.start()] + ' ' + text[m.end():]
+    for x in re.findall(r'(?<!\d)\d{3}(?!\d)', text):
+        add(x)
+    return out[:7], re.sub(r'\d+', ' ', text)
+
+
+def pick_letters(text):
+    """Имя -> буквы: Тимур -> TIM, TMR, TUR; два слова — ещё первая буква и две следующего, три — инициалы."""
+    words = [w for w in (re.sub('[^A-Z]', '', translit(w)) for w in re.findall(r'[^\W\d_]+', text)) if w]
+    out = []
+    add = lambda x: out.append(x) if len(x) == 3 and x not in out and x not in nice.BLOCKED else None
+    if words:
+        w = words[0]
+        add(w[:3])
+        add((w[0] + re.sub('[AEIOUY]', '', w[1:]))[:3])
+        if len(w) > 3:
+            add(w[0] + w[-2:])
+        if len(words) > 1:
+            add(w[0] + words[1][:2])
+            add(''.join(x[0] for x in words[:3]))
+    return out[:5]
+
+
+def cmd_pick(cid, region, arg):
+    """/pick 07.03.1995 Тимур — свободные номера с цифрами из даты и буквами из имени: по списку портала на вариант."""
+    digs, rest = pick_digits(arg)
+    lets = pick_letters(rest)
+    if not digs and not lets:
+        return say(cid, PICK_HELP)
+    jobs = [('d', x) for x in digs] + [('l', x) for x in lets]
+    wait = say(cid, '🎯 Подбираю: %d списков портала, это секунд пять…' % len(jobs))
+    mid = (wait.get('result') or {}).get('message_id')
+
+    def one(job):
+        k, x = job
+        try:
+            return srs.fetch_free(region, x) if k == 'd' else srs.fetch_free(region, '', x)
+        except Exception as e:
+            log('pick', region, x, e)
+            return None
+    with ThreadPoolExecutor(2) as ex:
+        res = list(ex.map(srs.carry(one), jobs))
+    if all(r is None for r in res):
+        return show(cid, mid, fail_text())
+    every = {}
+    for r in res:
+        every.update(r or {})
+    lines = ['🎯 <b>Подбор</b> для «%s» · %s' % (html.escape(' '.join(arg.split())[:60]), region_title(region))]
+    if digs and lets:
+        both = by_beauty({s: p for s, p in every.items() if s[:3] in digs and s[3:] in lets})
+        lines += ['', '⭐ <b>Совпало всё</b>: ' + (', '.join('%s — %s' % (card.pcmd(region, s), card.money(p))
+                                                         for s, p in both[:20]) or
+                                               'свободных, где и цифры, и буквы из подбора, сейчас нет.')]
+    for title, kd in (('🔢 Цифры', 'd'), ('🔤 Буквы', 'l')):
+        part = [(x, r) for (k, x), r in zip(jobs, res) if k == kd]
+        if not part:
+            continue
+        lines += ['', '<b>%s</b>' % title]
+        for x, r in part:
+            rows = by_beauty(r) if r else []
+            if r is None:
+                lines.append('%s — портал не ответил' % x)
+            elif not rows:
+                lines.append('%s — свободных нет' % x)
+            else:
+                lines.append('%s — %d: %s%s' % (card.scmd(region, x), len(rows), ', '.join(
+                    '%s %s' % (card.pcmd(region, s), card.money(p)) for s, p in rows[:PICK_MAX]),
+                    ' …' if len(rows) > PICK_MAX else ''))
+    lines += ['', 'Свободны без аукциона, цена в сомах. Нажми на номер — карточка, на цифры или буквы — весь список.']
+    pages = paginate('\n'.join(lines))
+    show(cid, mid, pages[0])
+    for page in pages[1:]:
+        say(cid, page)
 
 
 # ---------- тот же номер во всех регионах (/all) ----------
@@ -1767,8 +2074,9 @@ def on_message(m):
         return cmd_stats(cid)
     if cmd in ('/ban', '/unban') and cid == ADMIN:
         return cmd_ban(cid, arg, cmd == '/ban')
-    if cmd.startswith('/') and cmd not in ('/start', '/help', '/list', '/sub', '/mode', '/region', '/blat', '/soon', '/name',
-                                           '/bron', '/half', '/all'):
+    if cmd == '/backup' and cid == ADMIN:
+        return send_backup(cid)
+    if cmd.startswith('/') and cmd not in CMDS:
         # быстрый доступ: /777EEF и /02_777EEF — карточка, /EEF и /02_EEF — вся серия, /777 и /02_777 — все с цифрами
         q = cmd[1:].upper()
         mm = re.fullmatch(r'(?:(0[1-9])_)?(\d{3}[A-Z]{3})', q)
@@ -1779,7 +2087,11 @@ def on_message(m):
             return send_list(cid, mm.group(1) or DEFAULT_REGION, mm.group(2))
         return say(cid, HELP % region_title(region))
     if cmd in ('/start', '/help'):
-        say(cid, HELP % region_title(region))
+        mm = re.fullmatch(r'(0[1-9])_(\d{3}[A-Z]{3})', arg.strip().upper())
+        if cmd == '/start' and mm:      # пришёл по ссылке «Поделиться»: t.me/бот?start=01_777KYH — сразу карточка
+            show_plates(cid, [(mm.group(1), mm.group(2))])
+        else:
+            say(cid, HELP % region_title(region))
         if cmd == '/start' and 'region' not in S.chat(cid):     # первый запуск — один раз спрашиваем регион
             cmd_region(cid, intro='Для начала выбери регион — в нём буду искать, когда регион не указан. '
                                   'Сменить потом: /region')
@@ -1803,6 +2115,8 @@ def on_message(m):
         return cmd_bron(cid, region)
     if cmd == '/all':
         return cmd_all(cid, arg)
+    if cmd == '/pick':
+        return cmd_pick(cid, region, arg)
     if cmd == '/name':
         return cmd_name(cid, region, arg)
     if cmd == '/soon':
@@ -1856,6 +2170,11 @@ def on_callback(q):
         name = name_text(mm.group(3)) if mm else None
         done()
         return send_name(cid, mm.group(1), name, o0=mm.group(2) == '1', mid=mid) if name else None
+    if act == 'N':      # именной номер файлом без сжатия: регион|1/0|текст
+        mm = re.fullmatch(r'(0[1-9])\|([01])\|(.+)', rest)
+        name = name_text(mm.group(3)) if mm else None
+        done('Отправляю файл…' if name else '')
+        return send_name_file(cid, mm.group(1), name, mm.group(2) == '1') if name else None
     if act == 'v':      # другой вариант именного номера — новым сообщением: регион|текст
         mm = re.fullmatch(r'(0[1-9])\|(.+)', rest)
         name = name_text(mm.group(2)) if mm else None
@@ -1918,6 +2237,9 @@ def on_callback(q):
     if act == 'a':
         done()
         return cmd_all(cid, sym)
+    if act == 'h':
+        done()
+        return cmd_similar(cid, region, sym)
     done()
 
 
@@ -1935,6 +2257,7 @@ def main():
     if not me.get('ok'):
         sys.exit('getMe: %s' % me.get('description'))
     SOON.update(soon_load())
+    BOT_USER[0], STARTED[0] = me['result']['username'], now().strftime('%d.%m %H:%M')
     log('бот @%s, номеров под слежением %d, масок %d' % (me['result']['username'], len(S.d['watch']), len(S.d['masks'])))
     try:
         t0 = time.time()
@@ -1947,6 +2270,7 @@ def main():
         {'command': 'blat', 'description': 'Красивые номера'},
         {'command': 'half', 'description': 'Скоро подешевеют вдвое'},
         {'command': 'bron', 'description': 'Брони, которые могут сгореть'},
+        {'command': 'pick', 'description': 'Подбор по дате или имени: /pick Тимур 07.03'},
         {'command': 'all', 'description': 'Номер во всех регионах: /all 777KYH'},
         {'command': 'name', 'description': 'Именной номер: /name LEXUS'},
         {'command': 'list', 'description': 'За чем слежу'},
@@ -1967,6 +2291,7 @@ def main():
                 on_callback(u['callback_query'])
         except Exception:
             log('update', traceback.format_exc())
+            bump('err')
 
     while True:
         r = tg('getUpdates', {'offset': S.d.get('offset', 0), 'timeout': 50,
